@@ -175,6 +175,33 @@ pub fn status_badge(label: impl Into<SharedString>, ok: bool) -> Div {
         .child(label.into())
 }
 
+/// Shared Settings status pill with consistent padding, radius, and semantic tone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPillTone {
+    Ok,
+    Accent,
+    Warn,
+    Neutral,
+}
+
+pub fn settings_status_pill(label: impl Into<SharedString>, tone: SettingsPillTone) -> Div {
+    let (bg, fg) = match tone {
+        SettingsPillTone::Ok => (Palette::ok_soft(), Palette::ok()),
+        SettingsPillTone::Accent => (Palette::accent_soft(), Palette::accent_text()),
+        SettingsPillTone::Warn => (Palette::warn_soft(), Palette::warn()),
+        SettingsPillTone::Neutral => (Palette::surface_elevated(), Palette::muted()),
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_full()
+        .bg(bg)
+        .text_xs()
+        .text_color(fg)
+        .child(label.into())
+}
+
 /// Sidebar status row with bold label on the left and a `status_badge` on the right.
 pub fn status_row(label: &str, badge: &str, ok: bool) -> Div {
     div()

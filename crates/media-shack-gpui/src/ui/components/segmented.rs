@@ -1,4 +1,4 @@
-use super::buttons::{CTRL_BAR_HEIGHT, CTRL_BAR_RADIUS};
+use super::buttons::{CTRL_BAR_HEIGHT, CTRL_BAR_INNER_HEIGHT, CTRL_BAR_INNER_RADIUS, CTRL_BAR_RADIUS};
 use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -17,28 +17,30 @@ pub fn toolbar_seg_group() -> Div {
         .border_color(Palette::border())
 }
 
-/// Compact single-row segmented track container for inline/sidebar segmented controls.
+/// Compact single-row segmented track container matching `CTRL_BAR_HEIGHT` (30px).
 pub fn seg_track() -> Div {
     div()
         .flex()
         .items_center()
+        .min_h(px(CTRL_BAR_HEIGHT))
         .gap(px(2.0))
         .p(px(2.0))
-        .rounded(px(7.0))
+        .rounded(px(CTRL_BAR_RADIUS))
         .bg(Palette::seg_track())
         .border_1()
         .border_color(Palette::border())
 }
 
-/// Horizontal Settings-style wrapping segmented track matching Theme Mode / Accent controls.
+/// Horizontal Settings-style wrapping segmented track matching `CTRL_BAR_HEIGHT` (30px) when single-row.
 pub fn seg_track_bar() -> Div {
     div()
         .flex()
         .items_center()
         .flex_wrap()
+        .min_h(px(CTRL_BAR_HEIGHT))
         .gap(px(2.0))
         .p(px(2.0))
-        .rounded(px(8.0))
+        .rounded(px(CTRL_BAR_RADIUS))
         .bg(Palette::seg_track())
         .border_1()
         .border_color(Palette::border())
@@ -89,8 +91,8 @@ pub fn seg_option_base(
         .id(id)
         .role(Role::Button)
         .aria_toggled(active.into())
-        .py(px(4.0))
-        .rounded(px(5.0))
+        .h(px(CTRL_BAR_INNER_HEIGHT))
+        .rounded(px(CTRL_BAR_INNER_RADIUS))
         .flex()
         .items_center()
         .justify_center()

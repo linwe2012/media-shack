@@ -11,7 +11,7 @@ use crate::intelligence::{FaceGroupRecord, FaceObservationRecord};
 use media_shack_core::app_service::organize_ai::TagSuggestionReport;
 use crate::models::{MoveByTagResult, QueueTab, TabOrganizeOverview, TrashPreviewPlan};
 use crate::organize::{FileOpPreviewResult, OperationHistorySummary};
-use crate::ui::components::{empty_media_actions, lucide_icon, modal_btn, progress_bar, sidebar_card};
+use crate::ui::components::{empty_media_actions, lucide_icon, modal_btn, progress_bar, sidebar_card, CTRL_H_MD, CTRL_RADIUS_MD};
 use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -1414,10 +1414,12 @@ impl MediaShackApp {
                 div()
                     .id(id.into())
                     .relative()
+                    .flex()
+                    .items_center()
                     .overflow_hidden()
+                    .h(px(CTRL_H_MD))
                     .px(px(12.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
+                    .rounded(px(CTRL_RADIUS_MD))
                     .bg(Palette::surface_elevated())
                     .border_1()
                     .border_color(Palette::accent())

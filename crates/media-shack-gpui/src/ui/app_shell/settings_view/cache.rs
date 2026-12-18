@@ -2,7 +2,10 @@ use super::SettingsView;
 use crate::ui::app_shell::helpers::{format_bytes, format_thousands};
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::toggles::switch_row;
-use crate::ui::components::{lucide_icon, modal_btn, render_toggle_pill};
+use crate::ui::components::{
+    lucide_icon, modal_btn, render_toggle_pill, CTRL_H_MD, CTRL_H_SM, CTRL_RADIUS_MD,
+    CTRL_RADIUS_SM,
+};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
@@ -226,9 +229,9 @@ impl SettingsView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(5.0))
+                                                    .h(px(CTRL_H_MD))
                                                     .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(7.0))
+                                                    .rounded(px(CTRL_RADIUS_MD))
                                                     .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
@@ -271,9 +274,9 @@ impl SettingsView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(5.0))
+                                                    .h(px(CTRL_H_MD))
                                                     .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(7.0))
+                                                    .rounded(px(CTRL_RADIUS_MD))
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
                                                     .border_color(if can_clear_all {
@@ -482,9 +485,12 @@ impl SettingsView {
                                                 let can_del = !is_empty && !cache_busy && !conversion_busy;
                                                 div()
                                                     .id(SharedString::from(format!("st-cache-del-{}", cat.id)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .h(px(CTRL_H_SM))
                                                     .px(px(8.0))
-                                                    .py(px(3.5))
-                                                    .rounded(px(6.0))
+                                                    .rounded(px(CTRL_RADIUS_SM))
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
                                                     .border_color(Palette::border())
@@ -627,9 +633,12 @@ impl SettingsView {
                                             .child(
                                                 div()
                                                     .id("st-cache-flush-ram")
-                                            .px(px(8.0))
-                                            .py(px(3.5))
-                                            .rounded(px(6.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .h(px(CTRL_H_SM))
+                                                    .px(px(8.0))
+                                                    .rounded(px(CTRL_RADIUS_SM))
                                             .cursor_pointer()
                                             .bg(Palette::surface_elevated())
                                             .border_1()

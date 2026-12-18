@@ -104,7 +104,7 @@ pub fn get_face_engine_status(db: &Database) -> Result<FaceEngineStatus, String>
             } else {
                 (
                     FACE_MODE_CLASSICAL.to_string(),
-                    "YuNet + ArcFace (models not downloaded)".to_string(),
+                    "Download AI models to use AI".to_string(),
                 )
             }
         }
@@ -117,13 +117,13 @@ pub fn get_face_engine_status(db: &Database) -> Result<FaceEngineStatus, String>
             } else {
                 (
                     FACE_MODE_CLASSICAL.to_string(),
-                    "YuNet + MobileFaceNet (models not downloaded)".to_string(),
+                    "Download AI models to use AI".to_string(),
                 )
             }
         }
         _ => (
             FACE_MODE_CLASSICAL.to_string(),
-            "Classical (Heuristic / Haar)".to_string(),
+            "Classical".to_string(),
         ),
     };
 

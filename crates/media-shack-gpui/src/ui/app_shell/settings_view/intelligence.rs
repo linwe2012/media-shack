@@ -1,7 +1,10 @@
 use super::SettingsView;
 use crate::ui::components::toggles::switch_row;
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{lucide_icon, modal_btn, modal_btn_when, render_toggle_pill, seg_option, seg_track_bar};
+use crate::ui::components::{
+    lucide_icon, modal_btn, modal_btn_when, render_toggle_pill, seg_option, seg_track_bar,
+    settings_status_pill, SettingsPillTone,
+};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -214,41 +217,34 @@ impl SettingsView {
                                                     .text_color(Palette::muted())
                                                     .child("Changes take effect after saving."),
                                             )
-                                            .child(
-                                                div()
-                                                    .id("st-save-llm")
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .bg(Palette::accent())
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(Palette::accent_fg())
-                                                    .on_click(self.app_listener_local(cx, |this, _, _, cx| {
-                                                        if !this.settings.ui_settings.llm_enabled { return; }
-                                                        let ep = this.settings.llm_endpoint_input.read(cx).value().trim().to_string();
-                                                        let mdl = this.settings.llm_model_input.read(cx).value().trim().to_string();
-                                                        let key_raw = this.settings.llm_api_key_input.read(cx).value().trim().to_string();
-                                                        let cfg = crate::intelligence::LlmConfig {
-                                                            enabled: true,
-                                                            provider: this.settings.ui_settings.llm_provider.clone(),
-                                                            endpoint_url: ep,
-                                                            model_name: mdl,
-                                                            api_key: if key_raw.is_empty() { None } else { Some(key_raw) },
-                                                        };
-                                                        if let Err(error) = this.backend.llm_save_config(&cfg) {
-                                                            if let Ok(saved) = this.backend.llm_get_config() {
-                                                                this.settings.ui_settings.llm_enabled = saved.enabled;
-                                                            }
-                                                            this.settings.set_error_banner(format!("Could not save assistant settings: {error}"));
-                                                            return;
+                                            .child(modal_btn(
+                                                "st-save-llm",
+                                                "Save LLM Config",
+                                                true,
+                                                self.app_listener_local(cx, |this, _, _, cx| {
+                                                    if !this.settings.ui_settings.llm_enabled { return; }
+                                                    let ep = this.settings.llm_endpoint_input.read(cx).value().trim().to_string();
+                                                    let mdl = this.settings.llm_model_input.read(cx).value().trim().to_string();
+                                                    let key_raw = this.settings.llm_api_key_input.read(cx).value().trim().to_string();
+                                                    let cfg = crate::intelligence::LlmConfig {
+                                                        enabled: true,
+                                                        provider: this.settings.ui_settings.llm_provider.clone(),
+                                                        endpoint_url: ep,
+                                                        model_name: mdl,
+                                                        api_key: if key_raw.is_empty() { None } else { Some(key_raw) },
+                                                    };
+                                                    if let Err(error) = this.backend.llm_save_config(&cfg) {
+                                                        if let Ok(saved) = this.backend.llm_get_config() {
+                                                            this.settings.ui_settings.llm_enabled = saved.enabled;
                                                         }
-                                                        this.settings.ui_settings.llm_endpoint = cfg.endpoint_url;
-                                                        this.settings.ui_settings.llm_model = cfg.model_name;
-                                                        this.persist_settings();
-                                                    }))
-                                                    .child("Save LLM Config"),
-                                            ),
+                                                        this.settings.set_error_banner(format!("Could not save assistant settings: {error}"));
+                                                        return;
+                                                    }
+                                                    this.settings.ui_settings.llm_endpoint = cfg.endpoint_url;
+                                                    this.settings.ui_settings.llm_model = cfg.model_name;
+                                                    this.persist_settings();
+                                                }),
+                                            )),
                                     ),
                             ))
     }
@@ -289,6 +285,11 @@ impl SettingsView {
                             .child({
                                 let v_mode = vision_engine.as_ref().map(|v| v.mode.as_str()).unwrap_or("auto");
                                 let v_ready = vision_engine.as_ref().map(|v| v.rust_model_ready).unwrap_or(false);
+                                let v_ok = vision_engine.as_ref().map(|v| v.active_engine == "rust_ai").unwrap_or(false);
+                                let v_label = vision_engine
+                                    .as_ref()
+                                    .map(|v| v.active_engine_label.clone())
+                                    .unwrap_or_else(|| "Checking…".to_string());
                                 let v_dl = vision_downloading;
                                 let vision_modes = [
                                     ("auto", "Auto"),
@@ -297,15 +298,39 @@ impl SettingsView {
                                 ];
                                 div()
                                     .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .text_xs()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .py(px(2.0))
                                     .child(
                                         div()
-                                            .text_color(Palette::text())
-                                            .child(format!("Vision Semantic Engine ({})", if v_ready { "Models Ready" } else { "Not Downloaded" })),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.0))
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Palette::text())
+                                                            .child("Vision Semantic Engine"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child("Native Rust neural embeddings (SigLIP 2) or fast zero-download classical vectors"),
+                                                    ),
+                                            )
+                                            .child(settings_status_pill(
+                                                v_label,
+                                                if v_ok { SettingsPillTone::Ok } else { SettingsPillTone::Neutral },
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -379,12 +404,21 @@ impl SettingsView {
                             .when_some(vision_error, |card, err| {
                                 card.child(div().text_xs().text_color(Palette::danger()).child(err))
                             })
+                            .child(div().h(px(1.0)).w_full().bg(Palette::border()))
                             .child({
                                 let f_mode = face_engine.as_ref().map(|f| f.mode.as_str()).unwrap_or("ai_fast");
                                 let f_quality = f_mode == "ai_quality";
                                 let f_selected_ready = face_engine.as_ref().map(|f| {
                                     if f_quality { f.quality_models_ready } else { f.fast_models_ready }
                                 }).unwrap_or(false);
+                                let f_ok = face_engine
+                                    .as_ref()
+                                    .map(|f| f.active_engine == "ai_fast" || f.active_engine == "ai_quality")
+                                    .unwrap_or(false);
+                                let f_label = face_engine
+                                    .as_ref()
+                                    .map(|f| f.active_engine_label.clone())
+                                    .unwrap_or_else(|| "Checking…".to_string());
                                 let f_dl = face_downloading;
                                 let face_modes = [
                                     ("ai_fast", "Fast (YuNet + MobileFaceNet)"),
@@ -393,15 +427,39 @@ impl SettingsView {
                                 ];
                                 div()
                                     .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .text_xs()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .py(px(2.0))
                                     .child(
                                         div()
-                                            .text_color(Palette::text())
-                                            .child(format!("Face Recognition Engine ({})", if f_selected_ready { "Models Ready" } else { "Not Downloaded" })),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.0))
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(Palette::text())
+                                                            .child("Face Recognition Engine"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(Palette::muted())
+                                                            .child("Native Rust neural face networks (YuNet + MobileFaceNet / ArcFace) or classical heuristics"),
+                                                    ),
+                                            )
+                                            .child(settings_status_pill(
+                                                f_label,
+                                                if f_ok { SettingsPillTone::Ok } else { SettingsPillTone::Neutral },
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -566,39 +624,30 @@ impl SettingsView {
                                     .child(div().flex_1().child(Input::new(&ocr_alias_from_input).with_size(ComponentSize::XSmall)))
                                     .child(div().text_xs().text_color(Palette::muted()).child("→"))
                                     .child(div().flex_1().child(Input::new(&ocr_alias_to_input).with_size(ComponentSize::XSmall)))
-                                    .child(
-                                        div()
-                                            .id("st-save-alias")
-                                            .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(6.0))
-                                            .cursor_pointer()
-                                            .bg(Palette::surface_elevated())
-                                            .border_1()
-                                            .border_color(Palette::border())
-                                            .text_xs()
-                                            .text_color(Palette::text())
-                                            .on_click(self.app_listener_local(cx, |this, _, window, cx| {
-                                                let from = this.settings.ocr_alias_from_input.read(cx).value().trim().to_string();
-                                                let to = this.settings.ocr_alias_to_input.read(cx).value().trim().to_string();
-                                                if from.is_empty() || to.is_empty() {
-                                                    this.settings.set_error_banner("Enter both OCR alias and canonical creator.");
-                                                        return;
+                                    .child(modal_btn(
+                                        "st-save-alias",
+                                        "Save Alias",
+                                        false,
+                                        self.app_listener_local(cx, |this, _, window, cx| {
+                                            let from = this.settings.ocr_alias_from_input.read(cx).value().trim().to_string();
+                                            let to = this.settings.ocr_alias_to_input.read(cx).value().trim().to_string();
+                                            if from.is_empty() || to.is_empty() {
+                                                this.settings.set_error_banner("Enter both OCR alias and canonical creator.");
+                                                return;
+                                            }
+                                            match this.backend.ocr_save_creator_alias(&from, &to) {
+                                                Ok(_) => {
+                                                    this.settings.ui_settings.ocr_aliases.push((from.clone(), to.clone()));
+                                                    this.persist_settings();
+                                                    this.settings.ocr_alias_from_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                                    this.settings.ocr_alias_to_input.update(cx, |s, cx| s.set_value("", window, cx));
                                                 }
-                                                match this.backend.ocr_save_creator_alias(&from, &to) {
-                                                    Ok(_) => {
-                                                        this.settings.ui_settings.ocr_aliases.push((from.clone(), to.clone()));
-                                                        this.persist_settings();
-                                                        this.settings.ocr_alias_from_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                                        this.settings.ocr_alias_to_input.update(cx, |s, cx| s.set_value("", window, cx));
-                                                    }
-                                                    Err(e) => {
-                                                        this.settings.set_error_banner(format!("Failed to save OCR alias: {e}"));
-                                                    }
+                                                Err(e) => {
+                                                    this.settings.set_error_banner(format!("Failed to save OCR alias: {e}"));
                                                 }
-                                            }))
-                                            .child("Save Alias"),
-                                    ),
+                                            }
+                                        }),
+                                    )),
                             )
                             .when(!aliases.is_empty(), |el| {
                                 el.child(

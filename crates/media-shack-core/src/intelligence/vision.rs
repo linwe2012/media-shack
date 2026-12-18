@@ -238,39 +238,39 @@ pub fn get_vision_engine_status(db: &Database) -> Result<VisionEngineStatus, Str
             if ready && text_ready {
                 (
                     VISION_MODE_RUST_AI.to_string(),
-                    "Native Rust Neural (SigLIP 2 Open-Vocab)".to_string(),
+                    "Rust AI (SigLIP 2)".to_string(),
                 )
             } else if ready {
                 (
                     VISION_MODE_RUST_AI.to_string(),
-                    "SigLIP 2 Vision (download Text Encoder for Open-Vocab)".to_string(),
+                    "Download Text Encoder for Open-Vocab".to_string(),
                 )
             } else {
                 (
                     VISION_MODE_FAST_RUST.to_string(),
-                    "SigLIP 2 (model not downloaded)".to_string(),
+                    "Download AI model to use AI".to_string(),
                 )
             }
         }
         VISION_MODE_FAST_RUST => (
             VISION_MODE_FAST_RUST.to_string(),
-            "Fast Built-in Vector (64-dim)".to_string(),
+            "Classical (64-dim)".to_string(),
         ),
         _ => {
             if ready && text_ready {
                 (
                     VISION_MODE_RUST_AI.to_string(),
-                    "Native Rust Neural (SigLIP 2 Open-Vocab)".to_string(),
+                    "Rust AI (SigLIP 2)".to_string(),
                 )
             } else if ready {
                 (
                     VISION_MODE_RUST_AI.to_string(),
-                    "SigLIP 2 Vision (download Text Encoder for Open-Vocab)".to_string(),
+                    "Download Text Encoder for Open-Vocab".to_string(),
                 )
             } else {
                 (
                     VISION_MODE_FAST_RUST.to_string(),
-                    "Fast Built-in Vector (Download SigLIP 2 for Neural)".to_string(),
+                    "Download AI model to use AI".to_string(),
                 )
             }
         }

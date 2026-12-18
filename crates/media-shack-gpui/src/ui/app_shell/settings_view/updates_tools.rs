@@ -2,7 +2,10 @@ use super::SettingsView;
 use crate::ui::components::toggles::switch_row;
 use crate::ui::app_shell::helpers::{format_bytes, format_thousands, settings_tool_status_row};
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{lucide_icon, modal_btn, render_toggle_pill, seg_option, seg_track_bar};
+use crate::ui::components::{
+    lucide_icon, modal_btn, render_toggle_pill, seg_option, seg_track_bar, settings_status_pill,
+    SettingsPillTone, CTRL_H_MD, CTRL_RADIUS_MD,
+};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
@@ -175,9 +178,9 @@ impl SettingsView {
                                             .flex()
                                             .items_center()
                                             .gap(px(5.0))
+                                            .h(px(CTRL_H_MD))
                                             .px(px(10.0))
-                                            .py(px(5.0))
-                                            .rounded(px(7.0))
+                                            .rounded(px(CTRL_RADIUS_MD))
                                             .cursor_pointer()
                                             .bg(Palette::surface_elevated())
                                             .border_1()
@@ -658,9 +661,9 @@ impl SettingsView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(5.0))
+                                                    .h(px(CTRL_H_MD))
                                                     .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(7.0))
+                                                    .rounded(px(CTRL_RADIUS_MD))
                                                     .whitespace_nowrap()
                                                     .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
@@ -696,9 +699,9 @@ impl SettingsView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(5.0))
+                                                    .h(px(CTRL_H_MD))
                                                     .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(7.0))
+                                                    .rounded(px(CTRL_RADIUS_MD))
                                                     .whitespace_nowrap()
                                                     .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
@@ -731,9 +734,9 @@ impl SettingsView {
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(5.0))
+                                                    .h(px(CTRL_H_MD))
                                                     .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(7.0))
+                                                    .rounded(px(CTRL_RADIUS_MD))
                                                     .whitespace_nowrap()
                                                     .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
@@ -1112,24 +1115,14 @@ impl SettingsView {
                                                             .child("Cross-platform native Rust AI OCR (PP-OCRv6, 50+ languages, no Python required)"),
                                                     ),
                                             )
-                                            .child(
-                                                div()
-                                                    .px(px(8.0))
-                                                    .py(px(2.0))
-                                                    .rounded_full()
-                                                    .bg(if ocr_ok {
-                                                        Palette::ok_soft()
-                                                    } else {
-                                                        Palette::surface_elevated()
-                                                    })
-                                                    .text_xs()
-                                                    .text_color(if ocr_ok {
-                                                        Palette::ok()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .child(ocr_label),
-                                            ),
+                                            .child(settings_status_pill(
+                                                ocr_label,
+                                                if ocr_ok {
+                                                    SettingsPillTone::Ok
+                                                } else {
+                                                    SettingsPillTone::Neutral
+                                                },
+                                            )),
                                     )
                                     .child(
                                         div()

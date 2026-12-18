@@ -374,21 +374,14 @@ pub(in crate::ui::app_shell) fn settings_tool_status_row(title: &str, sub: &str,
                         .child(sub.to_string()),
                 ),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded_full()
-                .bg(if ok {
-                    Palette::ok_soft()
-                } else {
-                    Palette::surface_elevated()
-                })
-                .text_xs()
-                .text_color(if ok { Palette::ok() } else { Palette::muted() })
-                .child(badge.to_string()),
-        )
+        .child(crate::ui::components::settings_status_pill(
+            badge.to_string(),
+            if ok {
+                crate::ui::components::SettingsPillTone::Ok
+            } else {
+                crate::ui::components::SettingsPillTone::Neutral
+            },
+        ))
 }
 
 pub(super) fn format_bytes(bytes: u64) -> String {

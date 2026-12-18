@@ -2,7 +2,10 @@ use super::SettingsView;
 use crate::backend::AppUiSettings;
 use crate::mpv_player::MpvPlayer;
 use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{render_toggle_pill, seg_option, seg_track_bar, segmented::seg_option_base, toggles::switch_row};
+use crate::ui::components::{
+    modal_btn, render_toggle_pill, seg_option, seg_track_bar, segmented::seg_option_base,
+    settings_status_pill, toggles::switch_row, SettingsPillTone, CTRL_H_MD, CTRL_RADIUS_MD,
+};
 use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -247,9 +250,10 @@ impl SettingsView {
                                                         div()
                                                             .flex()
                                                             .items_center()
+                                                            .min_h(px(CTRL_H_MD))
                                                             .gap(px(4.0))
-                                                            .p(px(3.0))
-                                                            .rounded(px(8.0))
+                                                            .p(px(2.0))
+                                                            .rounded(px(CTRL_RADIUS_MD))
                                                             .bg(Palette::seg_track())
                                                             .border_1()
                                                             .border_color(Palette::border())
@@ -452,37 +456,30 @@ impl SettingsView {
                                                 )
                                                 .child(div().w_full().py(px(2.0)).child(bg_alpha_slider.clone())),
                                         )
-                                        .child(
-                                            div()
-                                                .id("st-alpha-reset")
-                                                .px(px(8.0))
-                                                .py(px(4.0))
-                                                .rounded(px(6.0))
-                                                .cursor_pointer()
-                                                .bg(Palette::surface_elevated())
-                                                .text_xs()
-                                                .text_color(Palette::muted())
-                                                .on_click(self.app_listener_shell(cx, |this, _, window, cx| {
-                                                    let defaults = AppUiSettings::default();
-                                                    this.settings.ui_settings.titlebar_alpha = defaults.titlebar_alpha;
-                                                    this.settings.ui_settings.bg_alpha = defaults.bg_alpha;
-                                                    this.settings.titlebar_alpha_slider.update(cx, |st, cx| {
-                                                        st.set_value(defaults.titlebar_alpha as f32, cx);
-                                                    });
-                                                    this.settings.bg_alpha_slider.update(cx, |st, cx| {
-                                                        st.set_value(defaults.bg_alpha as f32, cx);
-                                                    });
-                                                    Palette::set_window_material(
-                                                        &this.settings.ui_settings.window_material,
-                                                        defaults.titlebar_alpha,
-                                                        defaults.bg_alpha,
-                                                    );
-                                                    Palette::apply_window_appearance(window, cx);
-                                                    this.persist_settings();
-                                                    cx.notify();
-                                                }))
-                                                .child("Reset"),
-                                        ),
+                                        .child(modal_btn(
+                                            "st-alpha-reset",
+                                            "Reset",
+                                            false,
+                                            self.app_listener_shell(cx, |this, _, window, cx| {
+                                                let defaults = AppUiSettings::default();
+                                                this.settings.ui_settings.titlebar_alpha = defaults.titlebar_alpha;
+                                                this.settings.ui_settings.bg_alpha = defaults.bg_alpha;
+                                                this.settings.titlebar_alpha_slider.update(cx, |st, cx| {
+                                                    st.set_value(defaults.titlebar_alpha as f32, cx);
+                                                });
+                                                this.settings.bg_alpha_slider.update(cx, |st, cx| {
+                                                    st.set_value(defaults.bg_alpha as f32, cx);
+                                                });
+                                                Palette::set_window_material(
+                                                    &this.settings.ui_settings.window_material,
+                                                    defaults.titlebar_alpha,
+                                                    defaults.bg_alpha,
+                                                );
+                                                Palette::apply_window_appearance(window, cx);
+                                                this.persist_settings();
+                                                cx.notify();
+                                            }),
+                                        )),
                                 )
                             })
                             .child(div().h(px(1.0)).w_full().bg(Palette::border()))
@@ -549,20 +546,21 @@ impl SettingsView {
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .flex_wrap()
-                                    .gap(px(12.0))
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .py(px(2.0))
                                     .child(
                                         div()
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
                                             .child(
                                                 div()
                                                     .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
+                                                    .flex_col()
+                                                    .gap(px(1.0))
+                                                    .min_w_0()
                                                     .child(
                                                         div()
                                                             .text_xs()
@@ -572,55 +570,44 @@ impl SettingsView {
                                                     )
                                                     .child(
                                                         div()
-                                                            .px(px(6.0))
-                                                            .py(px(1.0))
-                                                            .rounded_full()
-                                                            .bg(if mpv_status.available {
-                                                                Palette::ok_soft()
-                                                            } else if mpv_initializing {
-                                                                Palette::accent_soft()
-                                                            } else {
-                                                                Palette::warn_soft()
-                                                            })
                                                             .text_xs()
-                                                            .text_color(if mpv_status.available {
-                                                                Palette::ok()
-                                                            } else if mpv_initializing {
-                                                                Palette::accent_text()
-                                                            } else {
-                                                                Palette::warn()
-                                                            })
+                                                            .text_color(Palette::muted())
                                                             .child(if mpv_status.available {
-                                                                "libmpv ready"
-                                                            } else if mpv_initializing {
-                                                                "Initializing libmpv…"
+                                                                format!(
+                                                                    "Native GPU playback via libmpv ({}) or launch your OS external player.",
+                                                                    mpv_status.library_path.as_deref().unwrap_or("libmpv")
+                                                                )
                                                             } else {
-                                                                "libmpv not found"
+                                                                format!(
+                                                                    "{} — or switch to External Player.",
+                                                                    mpv_status.install_hint
+                                                                )
                                                             }),
                                                     ),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(Palette::muted())
-                                                    .child(if mpv_status.available {
-                                                        format!(
-                                                            "Native GPU playback via libmpv ({}) or launch your OS external player.",
-                                                            mpv_status.library_path.as_deref().unwrap_or("libmpv")
-                                                        )
-                                                    } else {
-                                                        format!(
-                                                            "{} — or switch to External Player.",
-                                                            mpv_status.install_hint
-                                                        )
-                                                    }),
-                                            ),
+                                            .child(settings_status_pill(
+                                                if mpv_status.available {
+                                                    "libmpv ready"
+                                                } else if mpv_initializing {
+                                                    "Initializing libmpv…"
+                                                } else {
+                                                    "libmpv not found"
+                                                },
+                                                if mpv_status.available {
+                                                    SettingsPillTone::Ok
+                                                } else if mpv_initializing {
+                                                    SettingsPillTone::Accent
+                                                } else {
+                                                    SettingsPillTone::Warn
+                                                },
+                                            )),
                                     )
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.0))
+                                            .flex_wrap()
+                                            .gap(px(8.0))
                                             .child(
                                                 seg_track_bar().children(
                                                     [
@@ -648,48 +635,38 @@ impl SettingsView {
                                                     }),
                                                 ),
                                             )
-                                            .child(
-                                                div()
-                                                    .id("btn-recheck-libmpv")
-                                                    .px(px(8.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(6.0))
-                                                    .cursor_pointer()
-                                                    .bg(Palette::surface_elevated())
-                                                    .border_1()
-                                                    .border_color(Palette::border())
-                                                    .hover(|st| st.bg(Palette::hover_bg()))
-                                                    .text_xs()
-                                                    .text_color(Palette::text())
-                                                    .on_click(self.app_listener_local(cx, |this, _, _, cx| {
-                                                        if this.preview.mpv_player.is_some() || this.preview.mpv_initializing {
-                                                            cx.notify();
-                                                            return;
-                                                        }
-                                                        this.preview.mpv_initializing = true;
+                                            .child(modal_btn(
+                                                "btn-recheck-libmpv",
+                                                "Recheck",
+                                                false,
+                                                self.app_listener_local(cx, |this, _, _, cx| {
+                                                    if this.preview.mpv_player.is_some() || this.preview.mpv_initializing {
                                                         cx.notify();
-                                                        cx.spawn(async move |this, cx| {
-                                                            let (status, player) = cx
-                                                                .background_executor()
-                                                                .spawn(async move { MpvPlayer::init_with_status() })
-                                                                .await;
-                                                            let _ = this.update(cx, |app, cx| {
-                                                                if app.settings.ui_settings.preview_muted {
-                                                                    if let Some(ref mpv) = player {
-                                                                        mpv.set_muted(true);
-                                                                    }
+                                                        return;
+                                                    }
+                                                    this.preview.mpv_initializing = true;
+                                                    cx.notify();
+                                                    cx.spawn(async move |this, cx| {
+                                                        let (status, player) = cx
+                                                            .background_executor()
+                                                            .spawn(async move { MpvPlayer::init_with_status() })
+                                                            .await;
+                                                        let _ = this.update(cx, |app, cx| {
+                                                            if app.settings.ui_settings.preview_muted {
+                                                                if let Some(ref mpv) = player {
+                                                                    mpv.set_muted(true);
                                                                 }
-                                                                app.preview.mpv_initializing = false;
-                                                                app.preview.mpv_status = status;
-                                                                app.preview.mpv_player = player;
-                                                                app.notify_settings_view(cx);
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                        .detach();
-                                                    }))
-                                                    .child("Recheck"),
-                                            ),
+                                                            }
+                                                            app.preview.mpv_initializing = false;
+                                                            app.preview.mpv_status = status;
+                                                            app.preview.mpv_player = player;
+                                                            app.notify_settings_view(cx);
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
+                                                }),
+                                            )),
                                     ),
                             )
                             .child(

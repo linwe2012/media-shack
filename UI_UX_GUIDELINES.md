@@ -66,6 +66,7 @@
 - Never hand-roll ad-hoc duplicate controls (buttons, segmented groups, toggle switches, checkboxes, dropdown/popover surfaces, progress bars, sidebar cards, or modal backdrops) locally inside a view file.
 - **Tauri (`ui/src/components/`)**: Always import shared primitives (`AddMediaButtons.svelte`, `EmptyMediaActions.svelte`, `mediaActionsHtml.ts`, `SwitchRow.svelte`, `SegmentedControl.svelte`, `ProgressBar.svelte`, `DropdownMenu.svelte`) and rely on unified global CSS classes in `ui/src/styles.css` rather than scoping divergent overrides per container.
 - **GPUI (`crates/media-shack-gpui/src/ui/components/`)**: Always import shared primitives from `crate::ui::components::*` (`buttons`, `toggles`, `segmented`, `progress`, `menus`, `surfaces`) instead of creating view-local copies.
+- **GPUI Control Height Scale**: Never size buttons or segmented controls with ad-hoc vertical padding (`py(...)`). Use the shared scale in `components/buttons.rs`: `CTRL_H_SM` (`24px`) for compact row actions and inner segmented options, `CTRL_H_MD` (`30px`, aliased as `CTRL_BAR_HEIGHT`) for all standard buttons, segmented tracks (`seg_track`, `seg_track_bar`), and download triggers, and `CTRL_H_LG` (`34px`) for empty-state hero CTAs. Use `settings_status_pill` for right-aligned Settings status pills.
 - If a new reusable control or variant is needed, add it to the shared `components/` folder first and consume it from every view that needs it.
 
 ### Intentional Design Differences (Parity Exceptions)

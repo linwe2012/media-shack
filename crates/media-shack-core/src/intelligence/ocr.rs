@@ -154,16 +154,20 @@ pub fn get_ocr_engine_status(db: &Database) -> Result<OcrEngineStatus, String> {
     let rust_bytes = ppocrv6_models_size_bytes(&models_dir);
 
     let (active_engine, active_engine_label) = match mode.as_str() {
+        OCR_MODE_HEURISTIC_ONLY => (
+            OCR_MODE_HEURISTIC_ONLY.to_string(),
+            "Heuristic Only".to_string(),
+        ),
         OCR_MODE_RUST_AI => {
             if rust_ready {
                 (
                     OCR_MODE_RUST_AI.to_string(),
-                    "Native Rust AI OCR (PP-OCRv6)".to_string(),
+                    "Rust AI (PP-OCRv6)".to_string(),
                 )
             } else {
                 (
                     OCR_MODE_HEURISTIC_ONLY.to_string(),
-                    "Rust AI OCR (models not downloaded)".to_string(),
+                    "Download AI models to use AI".to_string(),
                 )
             }
         }
@@ -171,12 +175,12 @@ pub fn get_ocr_engine_status(db: &Database) -> Result<OcrEngineStatus, String> {
             if rust_ready {
                 (
                     OCR_MODE_RUST_AI.to_string(),
-                    "Native Rust AI OCR (PP-OCRv6)".to_string(),
+                    "Rust AI (PP-OCRv6)".to_string(),
                 )
             } else {
                 (
                     OCR_MODE_HEURISTIC_ONLY.to_string(),
-                    "Heuristic Only (Download AI OCR models)".to_string(),
+                    "Download AI models to use AI".to_string(),
                 )
             }
         }
