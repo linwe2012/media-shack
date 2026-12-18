@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use super::{build_mock_job, AppService};
 use crate::models::*;
 use crate::planner::{
@@ -373,7 +376,9 @@ pub fn heal_stale_ffprobe_errors(sched: &Scheduler, jobs: &mut [JobRecord]) {
             j.error_stage = None;
             j.error_message = None;
             j.updated_at = now;
-            let _ = sched.db.upsert_job(j);
+            if let Err(e) = sched.db.upsert_job(j) {
+                eprintln!("[import_probe] failed to heal stale ffprobe error for job {}: {e}", j.id);
+            }
         }
     }
 }
@@ -450,7 +455,13 @@ pub fn enqueue_background_probes(
             .clamp(2, 8);
 
         for (qid, ids) in by_queue {
-            let queue_jobs = sched.db.list_jobs_for_queue(&qid).unwrap_or_default();
+            let queue_jobs = match sched.db.list_jobs_for_queue(&qid) {
+                Ok(jobs) => jobs,
+                Err(e) => {
+                    eprintln!("[import_probe] failed to list jobs for queue {qid} during background probe: {e}");
+                    Vec::new()
+                }
+            };
             let already_probed = queue_jobs
                 .iter()
                 .filter(|j| j.probe.is_some() || j.error_message.is_some())
@@ -559,7 +570,16 @@ pub fn enqueue_background_probes(
                             job.error_message = Some("ffprobe not configured yet.".to_string());
                         }
                         job.updated_at = Utc::now().timestamp();
-                        let saved = sched_ref.db.write_background_probe(&job, expected_status).unwrap_or(false);
+                        let saved = match sched_ref.db.write_background_probe(&job, expected_status) {
+                            Ok(saved) => saved,
+                            Err(e) => {
+                                eprintln!(
+                                    "[import_probe] failed to persist background probe for job {}: {e}",
+                                    job.id
+                                );
+                                false
+                            }
+                        };
                         done_count.fetch_add(1, Ordering::Relaxed);
                         if let Ok(mut set) = active_probe_set().lock() {
                             set.remove(jid);
@@ -644,7 +664,7 @@ impl AppService {
             }
             j.status_reason = Some("Computing media stats…".to_string());
             j.updated_at = now;
-            let _ = self.scheduler.db.upsert_job(&j);
+            self.scheduler.db.upsert_job(&j)?;
             targets.push(j);
         }
 
@@ -1055,10 +1075,13 @@ impl AppService {
                         })
                     });
                 entry.resource_source = inferred_src;
-                let _ = self
+                if let Err(e) = self
                     .scheduler
                     .db
-                    .set_workspace_json("ws_tab_meta", &meta_map);
+                    .set_workspace_json("ws_tab_meta", &meta_map)
+                {
+                    eprintln!("[import_probe] failed to save ws_tab_meta after inferring resource source: {e}");
+                }
             }
         }
 
@@ -1511,10 +1534,13 @@ impl AppService {
             self.scheduler.db.upsert_jobs_batch(&new_jobs)?;
         }
         if !dir_mtimes.is_empty() {
-            let _ = self
+            if let Err(e) = self
                 .scheduler
                 .db
-                .upsert_dir_scan_cache(queue_id, &dir_mtimes);
+                .upsert_dir_scan_cache(queue_id, &dir_mtimes)
+            {
+                eprintln!("[import_probe] failed to update dir scan cache for queue {queue_id}: {e}");
+            }
         }
 
         let mut meta_map: HashMap<String, TabWorkspaceMeta> = self
@@ -1533,10 +1559,13 @@ impl AppService {
         {
             entry.resource_source = Some(source_label.clone());
         }
-        let _ = self
+        if let Err(e) = self
             .scheduler
             .db
-            .set_workspace_json("ws_tab_meta", &meta_map);
+            .set_workspace_json("ws_tab_meta", &meta_map)
+        {
+            eprintln!("[import_probe] failed to save ws_tab_meta for queue {queue_id}: {e}");
+        }
         self.scheduler.emit_snapshot_changed();
 
         Ok(ImportRealReport {
@@ -2053,7 +2082,9 @@ impl AppService {
                     .into_iter()
                     .filter(|(dir_str, _)| !Path::new(dir_str).starts_with(target_p))
                     .collect();
-                let _ = db.replace_tab_dir_mtimes(queue_id, &kept);
+                if let Err(e) = db.replace_tab_dir_mtimes(queue_id, &kept) {
+                    eprintln!("[import_probe] failed to update dir mtimes after removing source from queue {queue_id}: {e}");
+                }
             }
         }
         if let Ok(mut meta_map) =
@@ -2062,7 +2093,9 @@ impl AppService {
             if let Some(m) = meta_map.get_mut(queue_id) {
                 if m.resource_source.as_deref().map(str::trim) == Some(target) {
                     m.resource_source = remaining_roots.into_iter().next();
-                    let _ = db.set_workspace_json("ws_tab_meta", &meta_map);
+                    if let Err(e) = db.set_workspace_json("ws_tab_meta", &meta_map) {
+                        eprintln!("[import_probe] failed to save ws_tab_meta after removing source from queue {queue_id}: {e}");
+                    }
                 }
             }
         }
@@ -2556,10 +2589,13 @@ impl AppService {
             identity.preserved_missing_job_ids.extend(
                 identity.pruned_missing_job_ids.difference(&removed).cloned(),
             );
-            let _ = self
+            if let Err(e) = self
                 .scheduler
                 .db
-                .upsert_dir_scan_cache(queue_id, &updated_dirs);
+                .upsert_dir_scan_cache(queue_id, &updated_dirs)
+            {
+                eprintln!("[import_probe] failed to update dir scan cache during delta rescan for queue {queue_id}: {e}");
+            }
             self.scheduler.emit_snapshot_changed();
 
             let removed_count = removed.len();

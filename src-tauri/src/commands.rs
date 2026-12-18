@@ -280,6 +280,31 @@ pub fn update_repair_session(
     Ok(rec)
 }
 
+fn persist_repair_session_with_retry(
+    db: &crate::db::Database,
+    rec: &RepairJobRecord,
+    context: &str,
+) {
+    for attempt in 0..3u64 {
+        match db.upsert_repair_session(rec) {
+            Ok(()) => return,
+            Err(e) => {
+                let lower = e.to_ascii_lowercase();
+                let transient = lower.contains("locked") || lower.contains("busy");
+                if transient && attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                    continue;
+                }
+                eprintln!(
+                    "[media-shack] {context}: failed to persist repair session for queue {}: {e}",
+                    rec.queue_id
+                );
+                return;
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub fn run_repair_diagnosis(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
     let Some(run_guard) = ActiveKeyGuard::try_acquire(&ACTIVE_REPAIR_DIAG_QUEUES, queue_id.clone())
@@ -325,7 +350,7 @@ pub fn run_repair_diagnosis(state: State<'_, AppState>, queue_id: String) -> Res
         }
         rec.progress = None;
         rec.updated_at = Utc::now().timestamp();
-        let _ = sched.db.upsert_repair_session(&rec);
+        persist_repair_session_with_retry(&sched.db, &rec, "run_repair_diagnosis");
         sched.emit_snapshot_changed();
     });
     Ok(())
@@ -398,10 +423,15 @@ pub fn start_video_repair(state: State<'_, AppState>, queue_id: String) -> Resul
                 };
                 if let Some(ref sheet) = report.contact_sheet_path {
                     let preview_fname = format!("repair_{queue_id}.jpg");
-                    let _ = std::fs::create_dir_all(&sched.previews.preview_dir);
-                    let dst = sched.previews.preview_dir.join(&preview_fname);
-                    if std::fs::copy(sheet, &dst).is_ok() {
-                        rec.preview_sheet_filename = Some(preview_fname);
+                    if let Err(e) = std::fs::create_dir_all(&sched.previews.preview_dir) {
+                        eprintln!("[media-shack] start_video_repair: failed creating preview dir: {e}");
+                    } else {
+                        let dst = sched.previews.preview_dir.join(&preview_fname);
+                        if let Err(e) = std::fs::copy(sheet, &dst) {
+                            eprintln!("[media-shack] start_video_repair: failed copying contact sheet for {queue_id}: {e}");
+                        } else {
+                            rec.preview_sheet_filename = Some(preview_fname);
+                        }
                     }
                 }
                 if report.overall_status != "unrecoverable" {
@@ -411,7 +441,7 @@ pub fn start_video_repair(state: State<'_, AppState>, queue_id: String) -> Resul
                             "overall_status": report.overall_status,
                             "segments": report.segments.len(),
                         });
-                        let _ = crate::catalog::register_derived_file(
+                        if let Err(e) = crate::catalog::register_derived_file(
                             &sched.db,
                             &report.input_path,
                             Path::new(recovered_out),
@@ -419,7 +449,9 @@ pub fn start_video_repair(state: State<'_, AppState>, queue_id: String) -> Resul
                             details,
                             true,
                             Some(&ffprobe),
-                        );
+                        ) {
+                            eprintln!("[media-shack] start_video_repair: failed registering recovered file {recovered_out}: {e}");
+                        }
                     }
                 }
                 rec.report = Some(report);
@@ -432,7 +464,7 @@ pub fn start_video_repair(state: State<'_, AppState>, queue_id: String) -> Resul
         }
         rec.progress = None;
         rec.updated_at = Utc::now().timestamp();
-        let _ = sched.db.upsert_repair_session(&rec);
+        persist_repair_session_with_retry(&sched.db, &rec, "start_video_repair");
         sched.emit_snapshot_changed();
     });
     Ok(())
@@ -1137,7 +1169,8 @@ pub async fn get_comparison_frame(
         )?;
         if let Some((ref key, ref jid, ref cp)) = cache_target {
             if !decoded.is_empty() {
-                let _ = std::fs::create_dir_all(&storyboards_dir);
+                std::fs::create_dir_all(&storyboards_dir)
+                    .map_err(|e| format!("Failed creating storyboards cache dir: {e}"))?;
                 {
                     let disk_len = crate::cache_crypto::write_cache_file_atomic(
                         &db.app_data_dir, cp, &decoded, encrypt_caches,

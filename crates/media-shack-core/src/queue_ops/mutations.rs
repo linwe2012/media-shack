@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use super::enqueue::{
     keep_pending_variants_for_comparison, plan_aliased_template_destinations, refresh_cloned_source_metadata,
     repair_aliased_template_destinations, resolve_requeue_source_for_job,
@@ -54,7 +57,7 @@ pub fn start_queue_in_scheduler(
                         | JobStatus::Interrupted
                 )
             {
-                let _ = apply_config_and_recipe_to_job(
+                if let Err(e) = apply_config_and_recipe_to_job(
                     &q,
                     &q.recipe,
                     j,
@@ -62,7 +65,9 @@ pub fn start_queue_in_scheduler(
                     ffprobe_opt.as_ref(),
                     true,
                     false,
-                );
+                ) {
+                    eprintln!("[queue_ops] failed to apply config/recipe to job {}: {e}", j.id);
+                }
                 if j.plan.as_ref().map(|p| p.is_ready).unwrap_or(false) {
                     j.status = JobStatus::Ready;
                     j.status_reason = None;
@@ -168,7 +173,9 @@ pub fn stop_all_queues_for_quit(sched: &Scheduler) -> Result<(), String> {
             q.is_running = false;
             q.is_paused = true;
             q.waiting_reason = Some("Stopped on quit".to_string());
-            let _ = sched.db.upsert_queue(&q);
+            if let Err(e) = sched.db.upsert_queue(&q) {
+                eprintln!("[queue_ops] failed to persist stopped queue {} on quit: {e}", q.id);
+            }
         }
     }
     std::thread::sleep(std::time::Duration::from_millis(250));
@@ -294,7 +301,9 @@ pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, init
             }
         }
         if !heal_batch.is_empty() {
-            let _ = sched.db.upsert_jobs_batch(&heal_batch);
+            if let Err(e) = sched.db.upsert_jobs_batch(&heal_batch) {
+                eprintln!("[queue_ops] failed to persist healed pending-probe jobs: {e}");
+            }
         }
         let any_updated = !to_probe.is_empty();
         if !to_probe.is_empty() {
@@ -350,7 +359,9 @@ pub fn resume_pending_probes_in_scheduler(sched: std::sync::Arc<Scheduler>, init
             });
             if let Ok(updated_jobs) = finished.into_inner() {
                 if !updated_jobs.is_empty() {
-                    let _ = sched.db.upsert_jobs_batch(&updated_jobs);
+                    if let Err(e) = sched.db.upsert_jobs_batch(&updated_jobs) {
+                        eprintln!("[queue_ops] failed to persist resumed probe batch: {e}");
+                    }
                 }
             }
         }
@@ -373,7 +384,9 @@ pub fn start_all_ready_queues_in_scheduler(
         if q.tab_type == TabType::Encode && q.is_paused {
             for j in sched.db.list_jobs_for_queue(&q.id)? {
                 if j.status == JobStatus::Interrupted {
-                    let _ = sched.retry_job_with_fresh_preflight(&j.id);
+                    if let Err(e) = sched.retry_job_with_fresh_preflight(&j.id) {
+                        eprintln!("[queue_ops] failed to retry interrupted job {}: {e}", j.id);
+                    }
                 }
             }
         }
@@ -491,29 +504,34 @@ pub fn start_all_ready_queues_in_scheduler(
     })
 }
 
-fn resume_queues_if_no_consent(sched: &Scheduler, touched_queues: &HashSet<String>) {
+fn resume_queues_if_no_consent(
+    sched: &Scheduler,
+    touched_queues: &HashSet<String>,
+) -> Result<(), String> {
     for qid in touched_queues {
-        if let Ok(Some(mut q)) = sched.db.get_queue(qid) {
-            let needs_consent = q.cleanup_policy == CleanupPolicy::TrashAfterEachFile
-                && sched
+        if let Some(mut q) = sched.db.get_queue(qid)? {
+            let needs_consent = if q.cleanup_policy == CleanupPolicy::TrashAfterEachFile {
+                sched
                     .db
-                    .list_jobs_for_queue(qid)
-                    .map(|js| {
-                        js.iter().any(|j| {
-                            matches!(j.status, JobStatus::Ready | JobStatus::Queued)
-                                && j.consent_id.is_none()
-                        })
+                    .list_jobs_for_queue(qid)?
+                    .iter()
+                    .any(|j| {
+                        matches!(j.status, JobStatus::Ready | JobStatus::Queued)
+                            && j.consent_id.is_none()
                     })
-                    .unwrap_or(false);
+            } else {
+                false
+            };
             if !needs_consent {
                 q.is_running = true;
                 q.is_paused = false;
                 q.pause_after_current = false;
                 q.waiting_reason = None;
-                let _ = sched.db.upsert_queue(&q);
+                sched.db.upsert_queue(&q)?;
             }
         }
     }
+    Ok(())
 }
 
 /// Retries failed/canceled/interrupted/needs-attention jobs with fresh preflight checks.
@@ -533,7 +551,7 @@ pub fn retry_jobs_in_scheduler(sched: &Scheduler, job_ids: &[String]) -> Result<
             Err(e) => errors.push(e),
         }
     }
-    resume_queues_if_no_consent(sched, &touched_queues);
+    resume_queues_if_no_consent(sched, &touched_queues)?;
     sched.wake_scheduler();
     sched.emit_snapshot_changed();
     if count == 0 && !errors.is_empty() {
@@ -574,7 +592,7 @@ pub fn retry_jobs_tolerant_in_scheduler(
                 if retried.status == JobStatus::Ready {
                     retried.status_reason = Some("Retrying with tolerant decode".to_string());
                     retried.updated_at = Utc::now().timestamp();
-                    let _ = sched.db.upsert_job(&retried);
+                    sched.db.upsert_job(&retried)?;
                     touched_queues.insert(retried.queue_id);
                 }
                 count += 1;
@@ -582,7 +600,7 @@ pub fn retry_jobs_tolerant_in_scheduler(
             Err(e) => errors.push(e),
         }
     }
-    resume_queues_if_no_consent(sched, &touched_queues);
+    resume_queues_if_no_consent(sched, &touched_queues)?;
     sched.wake_scheduler();
     sched.emit_snapshot_changed();
     if count == 0 && !errors.is_empty() {
@@ -754,7 +772,7 @@ fn clone_and_enqueue_job_with_recipe_in_scheduler(
     if updated.status == JobStatus::Ready {
         let mut touched = HashSet::new();
         touched.insert(updated.queue_id.clone());
-        resume_queues_if_no_consent(sched, &touched);
+        resume_queues_if_no_consent(sched, &touched)?;
     }
     sched.wake_scheduler();
     sched.emit_snapshot_changed();

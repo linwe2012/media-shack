@@ -2673,7 +2673,8 @@ impl AppService {
         let cache_posters = cache_prefs.posters;
         let encrypt = cache_prefs.encrypt_image_caches;
         let cache_dir = crate::cache::posters_dir(&self.scheduler.db);
-        let _ = std::fs::create_dir_all(&cache_dir);
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Failed to create poster cache directory: {e}"))?;
         let source_meta =
             std::fs::metadata(src).map_err(|e| format!("Cannot inspect preview source: {e}"))?;
         let source_mtime = source_meta

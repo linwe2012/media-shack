@@ -281,7 +281,7 @@ pub fn run() {
             let app_data_dir = media_shack_core::ui_test_window::data_dir()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| resolve_app_data_dir(app));
-            let _ = std::fs::create_dir_all(&app_data_dir);
+            std::fs::create_dir_all(&app_data_dir)?;
             let instance_lock = acquire_instance_lock(&app_data_dir)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::AlreadyExists, e))?;
             let service = Arc::new(

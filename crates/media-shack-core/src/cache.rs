@@ -1,9 +1,34 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use crate::analysis::{analysis_cache_dir, clear_analysis_cache};
 use crate::db::Database;
 use chrono::Utc;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+fn remove_file_if_exists_logged(path: &Path, ctx: &str) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            eprintln!("[media-shack] cache ({ctx}): failed to remove file {}: {err}", path.display());
+            false
+        }
+    }
+}
+
+fn remove_dir_all_if_exists_logged(path: &Path, ctx: &str) -> bool {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            eprintln!("[media-shack] cache ({ctx}): failed to remove dir {}: {err}", path.display());
+            false
+        }
+    }
+}
 
 const CACHE_PREFS_KEY: &str = "cache_preferences";
 
@@ -108,25 +133,34 @@ pub fn register_cache_entry(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| abs_path.to_string_lossy().to_string());
     let now = Utc::now().timestamp();
-    if let Ok(conn) = db.lock_conn() {
-        let _ = conn.execute(
-            "INSERT INTO cache_entries (cache_key, namespace, rel_path, owner_kind, owner_id, bytes, last_accessed_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-             ON CONFLICT(cache_key) DO UPDATE SET
-                 namespace = excluded.namespace,
-                 rel_path = excluded.rel_path,
-                 owner_kind = COALESCE(cache_entries.owner_kind, excluded.owner_kind),
-                 owner_id = COALESCE(cache_entries.owner_id, excluded.owner_id),
-                 bytes = excluded.bytes,
-                 last_accessed_at = excluded.last_accessed_at",
-            params![cache_key, namespace, rel_path, owner_kind, owner_id, bytes as i64, now],
-        );
-        if let (Some(ok), Some(oid)) = (owner_kind, owner_id) {
-            let _ = conn.execute(
-                "INSERT OR IGNORE INTO cache_entry_owners (cache_key, owner_kind, owner_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![cache_key, ok, oid, now],
-            );
+    match db.lock_conn() {
+        Ok(conn) => {
+            if let Err(err) = conn.execute(
+                "INSERT INTO cache_entries (cache_key, namespace, rel_path, owner_kind, owner_id, bytes, last_accessed_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+                 ON CONFLICT(cache_key) DO UPDATE SET
+                     namespace = excluded.namespace,
+                     rel_path = excluded.rel_path,
+                     owner_kind = COALESCE(cache_entries.owner_kind, excluded.owner_kind),
+                     owner_id = COALESCE(cache_entries.owner_id, excluded.owner_id),
+                     bytes = excluded.bytes,
+                     last_accessed_at = excluded.last_accessed_at",
+                params![cache_key, namespace, rel_path, owner_kind, owner_id, bytes as i64, now],
+            ) {
+                eprintln!("[media-shack] cache (register_cache_entry): upsert failed for {cache_key}: {err}");
+            }
+            if let (Some(ok), Some(oid)) = (owner_kind, owner_id) {
+                if let Err(err) = conn.execute(
+                    "INSERT OR IGNORE INTO cache_entry_owners (cache_key, owner_kind, owner_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![cache_key, ok, oid, now],
+                ) {
+                    eprintln!("[media-shack] cache (register_cache_entry): owner link failed for {cache_key}: {err}");
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("[media-shack] cache (register_cache_entry): db lock failed for {cache_key}: {err}");
         }
     }
 }
@@ -210,10 +244,12 @@ pub fn purge_owner(db: &Database, owner_kind: &str, owner_id: &str) -> usize {
         candidate_keys.dedup();
 
         // Release ONLY this owner's references
-        let _ = conn.execute(
+        if let Err(err) = conn.execute(
             "DELETE FROM cache_entry_owners WHERE owner_kind = ?1 AND owner_id = ?2",
             params![owner_kind, owner_id],
-        );
+        ) {
+            eprintln!("[media-shack] cache (purge_owner): failed to delete owner refs for {owner_kind}/{owner_id}: {err}");
+        }
 
         let mut unreferenced = Vec::new();
         for key in candidate_keys {
@@ -232,16 +268,20 @@ pub fn purge_owner(db: &Database, owner_kind: &str, owner_id: &str) -> usize {
                 ) {
                     unreferenced.push((key.clone(), rel));
                 }
-                let _ = conn.execute(
+                if let Err(err) = conn.execute(
                     "DELETE FROM cache_entries WHERE cache_key = ?1",
                     params![&key],
-                );
+                ) {
+                    eprintln!("[media-shack] cache (purge_owner): failed to delete cache_entries row {key}: {err}");
+                }
             } else {
                 // Update legacy single-owner columns if they pointed to the purged owner
-                let _ = conn.execute(
+                if let Err(err) = conn.execute(
                     "UPDATE cache_entries SET owner_kind = NULL, owner_id = NULL WHERE cache_key = ?1 AND owner_kind = ?2 AND owner_id = ?3",
                     params![&key, owner_kind, owner_id],
-                );
+                ) {
+                    eprintln!("[media-shack] cache (purge_owner): failed to clear legacy owner on {key}: {err}");
+                }
             }
         }
         unreferenced
@@ -314,17 +354,28 @@ pub fn evict_namespace_lru(
         } else {
             db.app_data_dir.join(p)
         };
-        if full.starts_with(&db.app_data_dir) && full.is_file() {
-            let _ = std::fs::remove_file(&full);
+        let removed_ok = if full.starts_with(&db.app_data_dir) && full.is_file() {
+            remove_file_if_exists_logged(&full, "evict_namespace_lru")
+        } else {
+            true
+        };
+        if removed_ok {
+            total = total.saturating_sub(bytes);
+            freed = freed.saturating_add(bytes);
+            deleted_keys.push(key);
         }
-        total = total.saturating_sub(bytes);
-        freed = freed.saturating_add(bytes);
-        deleted_keys.push(key);
     }
     if !deleted_keys.is_empty() {
-        if let Ok(conn) = db.lock_conn() {
-            for k in &deleted_keys {
-                let _ = conn.execute("DELETE FROM cache_entries WHERE cache_key = ?1", params![k]);
+        match db.lock_conn() {
+            Ok(conn) => {
+                for k in &deleted_keys {
+                    if let Err(err) = conn.execute("DELETE FROM cache_entries WHERE cache_key = ?1", params![k]) {
+                        eprintln!("[media-shack] cache (evict_namespace_lru): failed to delete cache_entries row {k}: {err}");
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[media-shack] cache (evict_namespace_lru): db lock failed: {err}");
             }
         }
     }
@@ -332,11 +383,18 @@ pub fn evict_namespace_lru(
 }
 
 fn clear_namespace_index(db: &Database, namespace: &str) {
-    if let Ok(conn) = db.lock_conn() {
-        let _ = conn.execute(
-            "DELETE FROM cache_entries WHERE namespace = ?1",
-            params![namespace],
-        );
+    match db.lock_conn() {
+        Ok(conn) => {
+            if let Err(err) = conn.execute(
+                "DELETE FROM cache_entries WHERE namespace = ?1",
+                params![namespace],
+            ) {
+                eprintln!("[media-shack] cache (clear_namespace_index): failed for {namespace}: {err}");
+            }
+        }
+        Err(err) => {
+            eprintln!("[media-shack] cache (clear_namespace_index): db lock failed for {namespace}: {err}");
+        }
     }
 }
 
@@ -373,9 +431,9 @@ fn clear_dir_contents(dir: &Path) -> (u64, usize) {
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            let _ = std::fs::remove_dir_all(&p);
+            let _ = remove_dir_all_if_exists_logged(&p, "clear_dir_contents");
         } else {
-            let _ = std::fs::remove_file(&p);
+            let _ = remove_file_if_exists_logged(&p, "clear_dir_contents");
         }
     }
     (bytes, files)
@@ -515,9 +573,9 @@ fn clear_storyboard_and_samples(db: &Database) -> (u64, usize) {
         }
         let p = entry.path();
         if p.is_dir() {
-            let _ = std::fs::remove_dir_all(&p);
+            let _ = remove_dir_all_if_exists_logged(&p, "clear_storyboard_and_samples");
         } else {
-            let _ = std::fs::remove_file(&p);
+            let _ = remove_file_if_exists_logged(&p, "clear_storyboard_and_samples");
         }
     }
     (bytes, files)

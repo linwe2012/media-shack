@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use super::Database;
 use crate::models::*;
 use chrono::Utc;
@@ -208,8 +211,10 @@ impl Database {
         if let Ok(mut cached) = self.hash_cache_stats.lock() {
             *cached = None;
         }
-        let _ = conn.execute("DELETE FROM file_content_hash_cache", []);
-        let _ = conn.execute("DELETE FROM fingerprints", []);
+        conn.execute("DELETE FROM file_content_hash_cache", [])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM fingerprints", [])
+            .map_err(|e| e.to_string())?;
         Ok(deleted)
     }
 

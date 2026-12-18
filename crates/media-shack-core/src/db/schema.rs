@@ -1,8 +1,25 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use super::Database;
 use crate::models::*;
 use chrono::Utc;
 use rusqlite::params;
 use uuid::Uuid;
+
+fn exec_add_column_if_missing(conn: &rusqlite::Connection, sql: &str) -> Result<(), String> {
+    match conn.execute(sql, []) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.to_ascii_lowercase().contains("duplicate column name") {
+                Ok(())
+            } else {
+                Err(format!("Schema alter failed ({sql}): {msg}"))
+            }
+        }
+    }
+}
 
 impl Database {
     pub(super) fn migrate(&self) -> Result<(), String> {
@@ -536,7 +553,7 @@ impl Database {
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| format!("Schema check named_presets.playground_only failed: {e}"))?;
         if has_preset_pg_only == 0 {
             conn.execute_batch(
                 "ALTER TABLE named_presets ADD COLUMN playground_only INTEGER NOT NULL DEFAULT 0;",
@@ -550,7 +567,7 @@ impl Database {
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| format!("Schema check migration v5 failed: {e}"))?;
         if has_fts_lookup_v5 == 0 {
             let tx = conn.transaction().map_err(|e| e.to_string())?;
             tx.execute_batch(
@@ -580,7 +597,7 @@ impl Database {
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| format!("Schema check queues.tab_type failed: {e}"))?;
         if has_tab_type == 0 {
             conn.execute_batch(
                 "ALTER TABLE queues ADD COLUMN tab_type TEXT NOT NULL DEFAULT 'encode';",
@@ -593,7 +610,7 @@ impl Database {
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| format!("Schema check queues.output_config_json failed: {e}"))?;
         if has_output_cfg == 0 {
             conn.execute_batch(
                 "ALTER TABLE queues ADD COLUMN output_config_json TEXT NOT NULL DEFAULT '{}';",
@@ -606,7 +623,7 @@ impl Database {
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| format!("Schema check jobs.output_mode failed: {e}"))?;
         if has_job_out_mode == 0 {
             conn.execute_batch(
                 "ALTER TABLE jobs ADD COLUMN output_mode TEXT NOT NULL DEFAULT 'template_folder';
@@ -620,7 +637,7 @@ impl Database {
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| format!("Schema check queues.min_savings_mb failed: {e}"))?;
         if has_queue_min_mb == 0 {
             conn.execute_batch(
                 "ALTER TABLE queues ADD COLUMN min_savings_mb REAL NOT NULL DEFAULT 0.0;",
@@ -633,7 +650,7 @@ impl Database {
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| format!("Schema check jobs.min_savings_mb failed: {e}"))?;
         if has_job_min_mb == 0 {
             conn.execute_batch(
                 "ALTER TABLE jobs ADD COLUMN min_savings_mb REAL NOT NULL DEFAULT 0.0;",
@@ -646,7 +663,7 @@ impl Database {
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| format!("Schema check jobs.encode_elapsed_secs failed: {e}"))?;
         if has_job_encode_elapsed == 0 {
             conn.execute_batch("ALTER TABLE jobs ADD COLUMN encode_elapsed_secs REAL;")
                 .map_err(|e| format!("Schema reconcile job encode_elapsed_secs failed: {e}"))?;
@@ -666,7 +683,7 @@ impl Database {
                     params![col_name],
                     |r| r.get(0),
                 )
-                .unwrap_or(0);
+                .map_err(|e| format!("Schema check jobs.{col_name} failed: {e}"))?;
             if has_col == 0 {
                 conn.execute_batch(&format!(
                     "ALTER TABLE jobs ADD COLUMN {col_name} {col_type};"
@@ -693,7 +710,7 @@ impl Database {
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| format!("Schema probe backfill count failed: {e}"))?;
         if pending_backfill > 0 {
             let rows_to_fix: Vec<(String, String)> = {
                 let mut stmt = conn
@@ -715,7 +732,8 @@ impl Database {
                         let (codec, width, height, dur, br) =
                             Self::extract_probe_summary(parsed.as_ref());
                         let dur_marker = dur.or(Some(0.0));
-                        let _ = upd.execute(params![codec, width, height, dur_marker, br, id]);
+                        upd.execute(params![codec, width, height, dur_marker, br, id])
+                            .map_err(|e| format!("Schema probe backfill update failed: {e}"))?;
                     }
                 }
                 tx.commit().map_err(|e| e.to_string())?;
@@ -860,41 +878,41 @@ impl Database {
         )
         .map_err(|e| format!("Schema reconcile repair_sessions failed: {e}"))?;
 
-        let _ = conn.execute(
+        exec_add_column_if_missing(
+            &conn,
             "ALTER TABLE analysis_jobs ADD COLUMN attempt_generation INTEGER NOT NULL DEFAULT 1",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        exec_add_column_if_missing(
+            &conn,
             "ALTER TABLE media_files ADD COLUMN content_revision INTEGER NOT NULL DEFAULT 1",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        exec_add_column_if_missing(
+            &conn,
             "ALTER TABLE media_files ADD COLUMN analysis_unverified INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        exec_add_column_if_missing(
+            &conn,
             "ALTER TABLE file_content_hash_cache ADD COLUMN full_blake3 TEXT",
-            [],
-        );
+        )?;
         // Do not backfill identity from the current path: it may now name
         // different bytes. Legacy rows miss until a fresh, verified capture.
-        let _ = conn.execute(
+        exec_add_column_if_missing(
+            &conn,
             "ALTER TABLE file_content_hash_cache ADD COLUMN volume_id TEXT",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        exec_add_column_if_missing(
+            &conn,
             "ALTER TABLE file_content_hash_cache ADD COLUMN file_id TEXT",
-            [],
-        );
-        let _ = conn.execute(
+        )?;
+        exec_add_column_if_missing(
+            &conn,
             "ALTER TABLE publish_intents ADD COLUMN staged_head_hash TEXT",
-            [],
-        );
+        )?;
 
         // Demote any legacy GPUI-imported rows that were mistakenly inserted as `ready` with
         // placeholder `destination_path == source_path` in TemplateFolder mode back to `listed`
         // so unselected files are never auto-queued or block encoding selected files.
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE jobs
              SET status = 'listed', cleanup_outcome = 'none'
              WHERE status = 'ready'
@@ -903,7 +921,8 @@ impl Database {
                AND current_attempt_id IS NULL
                AND completed_at IS NULL",
             [],
-        );
+        )
+        .map_err(|e| format!("Schema legacy status demote failed: {e}"))?;
 
         Ok(())
     }

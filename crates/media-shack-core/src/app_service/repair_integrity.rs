@@ -110,7 +110,7 @@ impl AppService {
                 );
             });
             let res = recovery::diagnose_file(Path::new(&job.source_path), Some(&cb));
-            let _ = update_repair_items_locked(&repair_lock, &sched.db, |repair_map| {
+            if let Err(e) = update_repair_items_locked(&repair_lock, &sched.db, |repair_map| {
                 let cur = repair_map.entry(jid_owned.clone()).or_insert_with(|| rec);
                 match res {
                     Ok(diag) => {
@@ -124,7 +124,9 @@ impl AppService {
                     }
                 }
                 cur.updated_at = Utc::now().timestamp();
-            });
+            }) {
+                eprintln!("[media-shack] start_tab_repair_diagnosis failed to persist state for {}: {e}", jid_owned);
+            }
             sched.emit_snapshot_changed();
         });
         Ok(())
@@ -221,10 +223,15 @@ impl AppService {
                             };
                             if let Some(ref sheet) = report.contact_sheet_path {
                                 let preview_fname = format!("repair_{}.jpg", job.id);
-                                let _ = std::fs::create_dir_all(&sched.previews.preview_dir);
-                                let dst = sched.previews.preview_dir.join(&preview_fname);
-                                if std::fs::copy(sheet, &dst).is_ok() {
-                                    cur.preview_sheet_filename = Some(preview_fname);
+                                if let Err(e) = std::fs::create_dir_all(&sched.previews.preview_dir) {
+                                    eprintln!("[media-shack] failed to create preview dir for repair contact sheet: {e}");
+                                } else {
+                                    let dst = sched.previews.preview_dir.join(&preview_fname);
+                                    if let Err(e) = std::fs::copy(sheet, &dst) {
+                                        eprintln!("[media-shack] failed to copy repair contact sheet for {}: {e}", job.id);
+                                    } else {
+                                        cur.preview_sheet_filename = Some(preview_fname);
+                                    }
                                 }
                             }
                             if let Some(ref out_file) = report.output_path {
@@ -389,10 +396,15 @@ impl AppService {
                         };
                         if let Some(ref sheet) = report.contact_sheet_path {
                             let preview_fname = format!("repair_{}.jpg", job.id);
-                            let _ = std::fs::create_dir_all(&self.scheduler.previews.preview_dir);
-                            let dst = self.scheduler.previews.preview_dir.join(&preview_fname);
-                            if std::fs::copy(sheet, &dst).is_ok() {
-                                cur.preview_sheet_filename = Some(preview_fname);
+                            if let Err(e) = std::fs::create_dir_all(&self.scheduler.previews.preview_dir) {
+                                eprintln!("[media-shack] failed to create preview dir for repair contact sheet: {e}");
+                            } else {
+                                let dst = self.scheduler.previews.preview_dir.join(&preview_fname);
+                                if let Err(e) = std::fs::copy(sheet, &dst) {
+                                    eprintln!("[media-shack] failed to copy repair contact sheet for {}: {e}", job.id);
+                                } else {
+                                    cur.preview_sheet_filename = Some(preview_fname);
+                                }
                             }
                         }
                         if let Some(ref out_file) = report.output_path {

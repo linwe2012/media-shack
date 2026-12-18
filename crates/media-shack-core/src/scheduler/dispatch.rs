@@ -1,3 +1,6 @@
+#![deny(unused_must_use)]
+#![cfg_attr(not(test), deny(clippy::let_underscore_must_use))]
+
 use super::{
     format_bytes_short, format_canceled_stats_summary, source_fingerprint_matches,
     tool_capabilities_paths_valid, PendingSampleRequest, Scheduler,
@@ -55,7 +58,77 @@ where
     Err(last_err)
 }
 
+
+fn remove_file_if_exists_logged(path: &Path) {
+    if let Err(e) = std::fs::remove_file(path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("[scheduler] failed to remove file {}: {e}", path.display());
+        }
+    }
+}
+
+fn remove_dir_if_exists_logged(path: &Path) {
+    if let Err(e) = std::fs::remove_dir(path) {
+        if !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+        ) {
+            eprintln!("[scheduler] failed to remove staging dir {}: {e}", path.display());
+        }
+    }
+}
+
 impl Scheduler {
+    fn upsert_job_logged(&self, job: &JobRecord) {
+        if let Err(e) = retry_on_sqlite_busy(|| self.db.upsert_job(job)) {
+            eprintln!("[scheduler] failed to upsert job {}: {e}", job.id);
+        }
+    }
+
+    fn upsert_queue_logged(&self, queue: &QueueTab) {
+        if let Err(e) = retry_on_sqlite_busy(|| self.db.upsert_queue(queue)) {
+            eprintln!("[scheduler] failed to upsert queue {}: {e}", queue.id);
+        }
+    }
+
+    fn record_attempt_finish_logged(
+        &self,
+        attempt_id: &str,
+        exit_code: Option<i32>,
+        outcome: &str,
+    ) {
+        if let Err(e) = retry_on_sqlite_busy(|| {
+            self.db
+                .record_attempt_finish(attempt_id, exit_code, outcome)
+        }) {
+            eprintln!(
+                "[scheduler] failed to record attempt finish ({attempt_id}, {outcome}): {e}"
+            );
+        }
+    }
+
+    fn update_publish_intent_state_logged(
+        &self,
+        intent_id: &str,
+        state: &str,
+        final_dest: Option<&str>,
+    ) {
+        if let Err(e) = retry_on_sqlite_busy(|| {
+            self.db
+                .update_publish_intent_state(intent_id, state, final_dest)
+        }) {
+            eprintln!(
+                "[scheduler] failed to update publish intent {intent_id} -> {state}: {e}"
+            );
+        }
+    }
+
+    fn release_job_dispatch_claim_logged(&self, job_id: &str) {
+        if let Err(e) = retry_on_sqlite_busy(|| self.db.release_job_dispatch_claim(job_id)) {
+            eprintln!("[scheduler] failed to release dispatch claim for job {job_id}: {e}");
+        }
+    }
+
     fn upsert_job_with_retry(&self, job: &JobRecord) -> Result<(), String> {
         retry_on_sqlite_busy(|| self.db.upsert_job(job))
     }
@@ -269,7 +342,13 @@ impl Scheduler {
     }
 
     pub(super) fn pick_next_job(&self, rr_cursor: &mut usize) -> Option<(QueueTab, JobRecord)> {
-        let mut queues = self.db.list_queues().ok()?;
+        let mut queues = match self.db.list_queues() {
+            Ok(q) => q,
+            Err(e) => {
+                eprintln!("[scheduler] failed to list queues in pick_next_job: {e}");
+                return None;
+            }
+        };
         if queues.is_empty() {
             return None;
         }
@@ -420,15 +499,15 @@ impl Scheduler {
                         {
                             oq.waiting_reason =
                                 Some(format!("Waiting for {} to finish its current file", q.name));
-                            let _ = self.db.upsert_queue(oq);
+                            self.upsert_queue_logged(oq);
                         } else if o_idx == idx && q.waiting_reason.is_some() {
                             q.waiting_reason = None;
-                            let _ = self.db.upsert_queue(&q);
+                            self.upsert_queue_logged(&q);
                         }
                     }
                 } else if q.waiting_reason.is_some() {
                     q.waiting_reason = None;
-                    let _ = self.db.upsert_queue(&q);
+                    self.upsert_queue_logged(&q);
                 }
                 return Some((q, job));
             } else if db_error {
@@ -437,7 +516,7 @@ impl Scheduler {
                 });
                 if q.waiting_reason != reason {
                     q.waiting_reason = reason;
-                    let _ = self.db.upsert_queue(&q);
+                    self.upsert_queue_logged(&q);
                     self.emit_snapshot_changed();
                 }
             } else {
@@ -445,11 +524,11 @@ impl Scheduler {
                     q.is_running = false;
                     q.pause_after_current = false;
                     q.waiting_reason = None;
-                    let _ = self.db.upsert_queue(&q);
+                    self.upsert_queue_logged(&q);
                     self.emit_snapshot_changed();
                 } else if block_reason.is_some() && q.waiting_reason != block_reason {
                     q.waiting_reason = block_reason;
-                    let _ = self.db.upsert_queue(&q);
+                    self.upsert_queue_logged(&q);
                     self.emit_snapshot_changed();
                 }
             }
@@ -564,7 +643,7 @@ impl Scheduler {
             job.error_stage = Some("preflight".to_string());
             job.error_message = Some(e);
             job.updated_at = Utc::now().timestamp();
-            let _ = self.db.upsert_job(&job);
+            self.upsert_job_logged(&job);
             self.emit_snapshot_changed();
             return;
         }
@@ -576,7 +655,7 @@ impl Scheduler {
                     .to_string(),
             );
             job.updated_at = Utc::now().timestamp();
-            let _ = self.db.upsert_job(&job);
+            self.upsert_job_logged(&job);
             self.emit_snapshot_changed();
             return;
         }
@@ -594,7 +673,7 @@ impl Scheduler {
                     dest_path.display()
                 ));
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(&job);
+                self.upsert_job_logged(&job);
                 self.emit_snapshot_changed();
                 return;
             }
@@ -608,7 +687,7 @@ impl Scheduler {
                 dest_path.display()
             ));
             job.updated_at = Utc::now().timestamp();
-            let _ = self.db.upsert_job(&job);
+            self.upsert_job_logged(&job);
             self.emit_snapshot_changed();
             return;
         }
@@ -618,7 +697,7 @@ impl Scheduler {
         }
         if job.dest_volume_id.as_deref() != Some(vol_stats.volume_id.as_str()) {
             job.dest_volume_id = Some(vol_stats.volume_id.clone());
-            let _ = self.db.upsert_job(&job);
+            self.upsert_job_logged(&job);
         }
 
         if let Ok(caps) = destination_capabilities(dest_parent) {
@@ -630,7 +709,7 @@ impl Scheduler {
                     caps.fs_type, caps.mount_point
                 ));
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(&job);
+                self.upsert_job_logged(&job);
                 self.emit_snapshot_changed();
                 return;
             }
@@ -657,7 +736,7 @@ impl Scheduler {
             job.error_stage = Some("preflight".to_string());
             job.error_message = Some(reason);
             job.updated_at = Utc::now().timestamp();
-            let _ = self.db.upsert_job(&job);
+            self.upsert_job_logged(&job);
             self.emit_snapshot_changed();
             return;
         }
@@ -684,7 +763,7 @@ impl Scheduler {
             job.error_stage = Some("preflight".to_string());
             job.error_message = Some(reason);
             job.updated_at = Utc::now().timestamp();
-            let _ = self.db.upsert_job(&job);
+            self.upsert_job_logged(&job);
             self.emit_snapshot_changed();
             return;
         }
@@ -702,7 +781,7 @@ impl Scheduler {
                     latest_q.pause_after_current = false;
                     latest_q.is_paused = true;
                     latest_q.waiting_reason = Some("Paused by you".to_string());
-                    let _ = self.db.upsert_queue(&latest_q);
+                    self.upsert_queue_logged(&latest_q);
                 }
             }
             self.emit_snapshot_changed();
@@ -771,7 +850,7 @@ impl Scheduler {
             caps.ffmpeg_version, caps.ffprobe_version
         ));
         job.updated_at = Utc::now().timestamp();
-        let _ = self.db.upsert_job(&job);
+        self.upsert_job_logged(&job);
         self.emit_snapshot_changed();
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -911,7 +990,7 @@ impl Scheduler {
                         ));
                     }
                 }
-                let _ = self.db.record_attempt_finish(&attempt_id, None, "canceled");
+                self.record_attempt_finish_logged(&attempt_id, None, "canceled");
                 let (saved_out_bytes, reason) = format_canceled_stats_summary(
                     &job,
                     last_progress.as_ref(),
@@ -927,7 +1006,7 @@ impl Scheduler {
                 job.status_reason = Some(reason);
                 job.diagnostics = Some(diagnostics);
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(&job);
+                self.upsert_job_logged(&job);
             }
             EncodeRunOutcome::EarlyAbortedBelowSavings {
                 progress_pct,
@@ -936,9 +1015,7 @@ impl Scheduler {
                 est_output_bytes,
                 diagnostics,
             } => {
-                let _ = self
-                    .db
-                    .record_attempt_finish(&attempt_id, None, "below_savings_early");
+                self.record_attempt_finish_logged(&attempt_id, None, "below_savings_early");
                 let delta_str = if est_savings_pct >= 0.0 {
                     format!("{est_savings_pct:.1}% smaller")
                 } else {
@@ -953,16 +1030,14 @@ impl Scheduler {
                 ));
                 job.diagnostics = Some(diagnostics);
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(&job);
+                self.upsert_job_logged(&job);
             }
             EncodeRunOutcome::DiskReserveCrossed {
                 free_bytes,
                 reserve_bytes,
                 diagnostics,
             } => {
-                let _ = self
-                    .db
-                    .record_attempt_finish(&attempt_id, None, "reserve_crossed");
+                self.record_attempt_finish_logged(&attempt_id, None, "reserve_crossed");
                 let reason = format!(
                     "Stopped: destination free space ({}) crossed reserve ({}). Choose another destination or free space to retry.",
                     format_bytes_short(free_bytes),
@@ -977,7 +1052,7 @@ impl Scheduler {
                 job.error_message = Some(reason.clone());
                 job.diagnostics = Some(diagnostics);
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(&job);
+                self.upsert_job_logged(&job);
                 self.set_queue_waiting_reason(&queue.id, Some(reason));
             }
             EncodeRunOutcome::Failed {
@@ -988,9 +1063,7 @@ impl Scheduler {
                 if is_missing_tool_spawn_error(exit_code, &error_message, &diagnostics) {
                     let _ = self.refresh_tools(true);
                 }
-                let _ = self
-                    .db
-                    .record_attempt_finish(&attempt_id, exit_code, "failed");
+                self.record_attempt_finish_logged(&attempt_id, exit_code, "failed");
                 job.encode_elapsed_secs = Some(attempt_elapsed_secs);
                 self.mark_job_failed(
                     &mut queue,
@@ -1006,9 +1079,7 @@ impl Scheduler {
                 diagnostics,
             } => {
                 job.encode_elapsed_secs = Some(attempt_elapsed_secs);
-                let _ = self
-                    .db
-                    .record_attempt_finish(&attempt_id, Some(0), "encoded");
+                self.record_attempt_finish_logged(&attempt_id, Some(0), "encoded");
                 self.verify_and_publish(
                     &mut queue,
                     &mut job,
@@ -1032,7 +1103,7 @@ impl Scheduler {
                 latest_q.pause_after_current = false;
                 latest_q.is_paused = true;
                 latest_q.waiting_reason = Some("Paused by you".to_string());
-                let _ = self.db.upsert_queue(&latest_q);
+                self.upsert_queue_logged(&latest_q);
             }
         }
 
@@ -1102,13 +1173,13 @@ impl Scheduler {
             job.status_reason = Some("Checking actual video timestamps against the source…".into());
         }
         job.updated_at = Utc::now().timestamp();
-        let _ = self.db.upsert_job(job);
+        self.upsert_job_logged(job);
         self.emit_snapshot_changed();
 
         let Some(ref src_probe) = job.probe else {
             self.unregister_job_controls(&job.id);
-            let _ = std::fs::remove_file(partial_path);
-            let _ = std::fs::remove_dir(staging_dir);
+            remove_file_if_exists_logged(partial_path);
+            remove_dir_if_exists_logged(staging_dir);
             self.mark_job_failed(
                 queue,
                 job,
@@ -1120,8 +1191,8 @@ impl Scheduler {
         };
         let Some(ref plan) = job.plan else {
             self.unregister_job_controls(&job.id);
-            let _ = std::fs::remove_file(partial_path);
-            let _ = std::fs::remove_dir(staging_dir);
+            remove_file_if_exists_logged(partial_path);
+            remove_dir_if_exists_logged(staging_dir);
             self.mark_job_failed(queue, job, "verifying", "Missing track plan", diagnostics);
             return;
         };
@@ -1159,14 +1230,14 @@ impl Scheduler {
         let diagnostics = details.as_str();
         self.unregister_job_controls(&job.id);
         if cancel_flag.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_file(partial_path);
-            let _ = std::fs::remove_dir(staging_dir);
+            remove_file_if_exists_logged(partial_path);
+            remove_dir_if_exists_logged(staging_dir);
             job.status = JobStatus::Canceled;
             job.status_reason = Some("Canceled before publication · original kept".into());
             job.full_decode_verified = false;
             job.cleanup_outcome = CleanupOutcome::Kept;
             job.updated_at = Utc::now().timestamp();
-            let _ = self.db.upsert_job(job);
+            self.upsert_job_logged(job);
             return;
         }
 
@@ -1184,8 +1255,8 @@ impl Scheduler {
                 job.status_reason = None;
                 job.full_decode_verified = false;
                 job.cleanup_outcome = CleanupOutcome::Kept;
-                let _ = std::fs::remove_file(partial_path);
-                let _ = std::fs::remove_dir(staging_dir);
+                remove_file_if_exists_logged(partial_path);
+                remove_dir_if_exists_logged(staging_dir);
                 self.mark_job_failed(
                     queue,
                     job,
@@ -1208,8 +1279,8 @@ impl Scheduler {
             let actual_saved_bytes = job.input_bytes.saturating_sub(report.output_bytes);
             let mb_failed = min_saved_bytes > 0 && actual_saved_bytes < min_saved_bytes;
             if pct_failed || mb_failed {
-                let _ = std::fs::remove_file(partial_path);
-                let _ = std::fs::remove_dir(staging_dir);
+                remove_file_if_exists_logged(partial_path);
+                remove_dir_if_exists_logged(staging_dir);
                 job.status = JobStatus::BelowSavingsTarget;
                 job.output_bytes = Some(report.output_bytes);
                 job.status_reason = Some(if job.min_savings_mb > 0.0 {
@@ -1226,7 +1297,7 @@ impl Scheduler {
                 job.cleanup_outcome = CleanupOutcome::Kept;
                 job.diagnostics = Some(diagnostics.to_string());
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
+                self.upsert_job_logged(job);
                 return;
             }
         }
@@ -1286,8 +1357,8 @@ impl Scheduler {
             initial_state,
         ) {
             if review.is_some() {
-                let _ = std::fs::remove_file(partial_path);
-                let _ = std::fs::remove_dir(staging_dir);
+                remove_file_if_exists_logged(partial_path);
+                remove_dir_if_exists_logged(staging_dir);
                 self.mark_job_failed(queue, job, "verifying", &format!("Could not safely stage video for review: {e}"), diagnostics);
                 return;
             }
@@ -1509,10 +1580,8 @@ impl Scheduler {
                     && publish_staged_file(partial_path, final_dest, true)
                         == PublishOutcome::Published
                 {
-                    let _ = self
-                        .db
-                        .update_publish_intent_state(intent_id, "published", None);
-                    let _ = std::fs::remove_dir(staging_dir);
+                    self.update_publish_intent_state_logged(intent_id, "published", None);
+                    remove_dir_if_exists_logged(staging_dir);
                     job.status = JobStatus::NeedsAttention;
                     job.output_bytes = Some(output_bytes);
                     job.output_fingerprint = capture_file_identity_with_blake3(final_dest).ok();
@@ -1527,12 +1596,10 @@ impl Scheduler {
                         job.diagnostics = Some(diag.to_string());
                     }
                     job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(job);
+                    self.upsert_job_logged(job);
                     return false;
                 }
-                let _ = self
-                    .db
-                    .update_publish_intent_state(
+                self.update_publish_intent_state_logged(
                         intent_id,
                         if is_reuse { "awaiting_exact_path_review" } else { "awaiting_confirmation" },
                         None,
@@ -1559,7 +1626,7 @@ impl Scheduler {
                     job.diagnostics = Some(diag.to_string());
                 }
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
+                self.upsert_job_logged(job);
                 return false;
             }
 
@@ -1575,9 +1642,7 @@ impl Scheduler {
                 src_fp_for_protect.as_ref(),
             ) {
                 Ok(true) => {
-                    let _ =
-                        self.db
-                            .update_publish_intent_state(intent_id, "needs_attention", None);
+                    self.update_publish_intent_state_logged(intent_id, "needs_attention", None);
                     job.status = JobStatus::NeedsAttention;
                     job.staged_path = Some(partial_path.to_string_lossy().to_string());
                     job.staged_bytes = Some(output_bytes);
@@ -1592,13 +1657,11 @@ impl Scheduler {
                         job.diagnostics = Some(diag.to_string());
                     }
                     job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(job);
+                    self.upsert_job_logged(job);
                     return false;
                 }
                 Err(e) => {
-                    let _ =
-                        self.db
-                            .update_publish_intent_state(intent_id, "needs_attention", None);
+                    self.update_publish_intent_state_logged(intent_id, "needs_attention", None);
                     job.status = JobStatus::NeedsAttention;
                     job.staged_path = Some(partial_path.to_string_lossy().to_string());
                     job.staged_bytes = Some(output_bytes);
@@ -1612,7 +1675,7 @@ impl Scheduler {
                         job.diagnostics = Some(diag.to_string());
                     }
                     job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(job);
+                    self.upsert_job_logged(job);
                     return false;
                 }
                 Ok(false) => {}
@@ -1622,9 +1685,7 @@ impl Scheduler {
             if !crate::platform::paths_refer_to_same_file(&src_path, final_dest)
                 && final_dest.exists()
             {
-                let _ =
-                    self.db
-                        .update_publish_intent_state(intent_id, "needs_attention", None);
+                self.update_publish_intent_state_logged(intent_id, "needs_attention", None);
                 job.status = JobStatus::NeedsAttention;
                 job.staged_path = Some(partial_path.to_string_lossy().to_string());
                 job.staged_bytes = Some(output_bytes);
@@ -1640,7 +1701,7 @@ impl Scheduler {
                     job.diagnostics = Some(diag.to_string());
                 }
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
+                self.upsert_job_logged(job);
                 return false;
             }
 
@@ -1663,10 +1724,8 @@ impl Scheduler {
                 });
             match replacement {
                 Ok(_) => {
-                    let _ = self
-                        .db
-                        .update_publish_intent_state(intent_id, "published", None);
-                    let _ = std::fs::remove_dir(staging_dir);
+                    self.update_publish_intent_state_logged(intent_id, "published", None);
+                    remove_dir_if_exists_logged(staging_dir);
                     self.complete_published_job(
                         job,
                         ffprobe_path,
@@ -1681,9 +1740,7 @@ impl Scheduler {
                     return true;
                 }
                 Err(e) => {
-                    let _ = self
-                        .db
-                        .update_publish_intent_state(intent_id, "failed", None);
+                    self.update_publish_intent_state_logged(intent_id, "failed", None);
                     job.status = JobStatus::NeedsAttention;
                     job.staged_path = Some(partial_path.to_string_lossy().to_string());
                     job.staged_bytes = Some(output_bytes);
@@ -1695,7 +1752,7 @@ impl Scheduler {
                         job.diagnostics = Some(diag.to_string());
                     }
                     job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(job);
+                    self.upsert_job_logged(job);
                     return false;
                 }
             }
@@ -1725,7 +1782,7 @@ impl Scheduler {
             ) {
                 *final_dest = resolved;
                 job.destination_path = final_dest.to_string_lossy().to_string();
-                let _ = self.db.update_publish_intent_state(
+                self.update_publish_intent_state_logged(
                     intent_id,
                     "pending",
                     Some(&job.destination_path),
@@ -1736,10 +1793,8 @@ impl Scheduler {
 
         match publish_res {
             PublishOutcome::Published => {
-                let _ = self
-                    .db
-                    .update_publish_intent_state(intent_id, "published", None);
-                let _ = std::fs::remove_dir(staging_dir);
+                self.update_publish_intent_state_logged(intent_id, "published", None);
+                remove_dir_if_exists_logged(staging_dir);
                 self.complete_published_job(
                     job,
                     ffprobe_path,
@@ -1754,9 +1809,7 @@ impl Scheduler {
                 true
             }
             PublishOutcome::DestinationExists => {
-                let _ = self
-                    .db
-                    .update_publish_intent_state(intent_id, "failed", None);
+                self.update_publish_intent_state_logged(intent_id, "failed", None);
                 job.status = JobStatus::NeedsAttention;
                 job.output_bytes = Some(output_bytes);
                 job.full_decode_verified = full_decode_verified;
@@ -1769,13 +1822,11 @@ impl Scheduler {
                     job.diagnostics = Some(diag.to_string());
                 }
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
+                self.upsert_job_logged(job);
                 false
             }
             PublishOutcome::Error(e) => {
-                let _ = self
-                    .db
-                    .update_publish_intent_state(intent_id, "failed", None);
+                self.update_publish_intent_state_logged(intent_id, "failed", None);
                 job.status = JobStatus::NeedsAttention;
                 job.output_bytes = Some(output_bytes);
                 job.full_decode_verified = full_decode_verified;
@@ -1785,7 +1836,7 @@ impl Scheduler {
                     job.diagnostics = Some(diag.to_string());
                 }
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(job);
+                self.upsert_job_logged(job);
                 false
             }
         }
@@ -1859,7 +1910,7 @@ impl Scheduler {
         };
         job.completed_at = Some(Utc::now().timestamp());
         job.updated_at = Utc::now().timestamp();
-        let _ = self.db.upsert_job(job);
+        self.upsert_job_logged(job);
 
         let rel_type = if job.recipe.family == PresetFamily::Remux {
             "remuxed_from"
@@ -1872,7 +1923,7 @@ impl Scheduler {
             "input_bytes": job.input_bytes,
             "output_bytes": output_bytes,
         });
-        let _ = crate::catalog::register_derived_file(
+        if let Err(e) = crate::catalog::register_derived_file(
             &self.db,
             &old_source_path,
             final_dest,
@@ -1880,7 +1931,9 @@ impl Scheduler {
             details,
             true,
             ffprobe_path,
-        );
+        ) {
+            eprintln!("[scheduler] failed to register derived file for job {}: {e}", job.id);
+        }
 
         if replaced_original {
             crate::cache::purge_owner(&self.db, "source", &old_source_path);
@@ -1901,7 +1954,9 @@ impl Scheduler {
 
         if !replaced_original && job.cleanup_policy == CleanupPolicy::TrashAfterEachFile {
             let _guard = self.cleanup_lock.lock();
-            let _ = execute_cleanup_for_job(&self.db, ffmpeg_path, &job.id, true);
+            if let Err(e) = execute_cleanup_for_job(&self.db, ffmpeg_path, &job.id, true) {
+                eprintln!("[scheduler] failed to execute cleanup for job {}: {e}", job.id);
+            }
         }
     }
 
@@ -1920,20 +1975,20 @@ impl Scheduler {
             job.diagnostics = Some(diagnostics.to_string());
         }
         job.updated_at = Utc::now().timestamp();
-        let _ = self.db.upsert_job(job);
+        self.upsert_job_logged(job);
 
         if let Ok(Some(mut latest_q)) = self.db.get_queue(&queue.id) {
             if latest_q.error_policy == ErrorPolicy::PauseOnFirst {
                 latest_q.is_paused = true;
                 latest_q.waiting_reason = Some(format!("Paused on error: {cause}"));
-                let _ = self.db.upsert_queue(&latest_q);
+                self.upsert_queue_logged(&latest_q);
             }
         }
     }
 
     fn release_preflight_claim(&self, job: &mut JobRecord) {
         if job.status == JobStatus::Probing {
-            let _ = self.db.release_job_dispatch_claim(&job.id);
+            self.release_job_dispatch_claim_logged(&job.id);
             job.status = JobStatus::Ready;
         }
     }
@@ -1941,7 +1996,7 @@ impl Scheduler {
     fn set_queue_waiting_reason(&self, queue_id: &str, reason: Option<String>) {
         if let Ok(Some(mut latest_q)) = self.db.get_queue(queue_id) {
             latest_q.waiting_reason = reason;
-            let _ = self.db.upsert_queue(&latest_q);
+            self.upsert_queue_logged(&latest_q);
         }
     }
 
@@ -1970,7 +2025,7 @@ impl Scheduler {
                 job.error_stage = Some("preflight".to_string());
                 job.error_message = Some(msg.clone());
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(&job);
+                self.upsert_job_logged(&job);
                 self.emit_snapshot_changed();
                 return Err(msg);
             }
@@ -1982,7 +2037,7 @@ impl Scheduler {
                 job.error_stage = Some("preflight".to_string());
                 job.error_message = Some(msg.clone());
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(&job);
+                self.upsert_job_logged(&job);
                 self.emit_snapshot_changed();
                 return Err(msg);
             }
@@ -2004,7 +2059,7 @@ impl Scheduler {
                     job.error_stage = Some("preflight".to_string());
                     job.error_message = Some(msg.clone());
                     job.updated_at = Utc::now().timestamp();
-                    let _ = self.db.upsert_job(&job);
+                    self.upsert_job_logged(&job);
                     self.emit_snapshot_changed();
                     return Err(msg);
                 }
@@ -2018,7 +2073,7 @@ impl Scheduler {
                 job.error_stage = Some("preflight".to_string());
                 job.error_message = Some(msg.clone());
                 job.updated_at = Utc::now().timestamp();
-                let _ = self.db.upsert_job(&job);
+                self.upsert_job_logged(&job);
                 self.emit_snapshot_changed();
                 return Err(msg);
             }
@@ -2062,7 +2117,7 @@ impl Scheduler {
             for mut q in queues {
                 if q.is_running && !q.is_paused {
                     q.waiting_reason = None;
-                    let _ = self.db.upsert_queue(&q);
+                    self.upsert_queue_logged(&q);
                 }
                 if let Ok(jobs) = self.db.list_jobs_for_queue(&q.id) {
                     for mut job in jobs {
@@ -2117,7 +2172,7 @@ impl Scheduler {
                             job.status = JobStatus::Ready;
                         }
                         job.updated_at = Utc::now().timestamp();
-                        let _ = self.db.upsert_job(&job);
+                        self.upsert_job_logged(&job);
                     }
                 }
             }
@@ -2420,18 +2475,23 @@ impl Scheduler {
             job.recipe.container.ext()
         ));
 
-        if std::fs::create_dir_all(&staging_dir).is_err()
-            || std::fs::copy(encoded_file, &partial_path).is_err()
+        if let Err(e) = std::fs::create_dir_all(&staging_dir)
+            .and_then(|_| std::fs::copy(encoded_file, &partial_path).map(|_| ()))
         {
-            let _ = std::fs::remove_file(&partial_path);
-            let _ = std::fs::remove_dir(&staging_dir);
+            eprintln!(
+                "[scheduler] failed to stage reused output {} -> {}: {e}",
+                encoded_file.display(),
+                partial_path.display()
+            );
+            remove_file_if_exists_logged(&partial_path);
+            remove_dir_if_exists_logged(&staging_dir);
             self.release_preflight_claim(job);
             return false;
         }
 
         let Ok(staged_fp) = capture_file_identity(&partial_path) else {
-            let _ = std::fs::remove_file(&partial_path);
-            let _ = std::fs::remove_dir(&staging_dir);
+            remove_file_if_exists_logged(&partial_path);
+            remove_dir_if_exists_logged(&staging_dir);
             self.release_preflight_claim(job);
             return false;
         };
@@ -2456,8 +2516,8 @@ impl Scheduler {
             )
             .is_err()
         {
-            let _ = std::fs::remove_file(&partial_path);
-            let _ = std::fs::remove_dir(&staging_dir);
+            remove_file_if_exists_logged(&partial_path);
+            remove_dir_if_exists_logged(&staging_dir);
             self.release_preflight_claim(job);
             return false;
         }
@@ -2473,7 +2533,7 @@ impl Scheduler {
         job.status = JobStatus::Publishing;
         job.encode_elapsed_secs = Some(0.0);
         job.updated_at = Utc::now().timestamp();
-        let _ = self.db.upsert_job(job);
+        self.upsert_job_logged(job);
         self.emit_snapshot_changed();
 
         let reuse_summary = format!("Reused encode from {primary_source_name}");

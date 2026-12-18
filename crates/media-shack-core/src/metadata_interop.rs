@@ -771,7 +771,9 @@ pub fn import_sidecar_for_file(
             )?;
         }
     }
-    let _ = refresh_fts_for_asset(db, &entry.asset_id);
+    if let Err(e) = refresh_fts_for_asset(db, &entry.asset_id) {
+        eprintln!("[metadata_interop] failed to refresh FTS for asset {}: {e}", entry.asset_id);
+    }
     Ok(MetadataSyncReport {
         file_key: file_key.to_string(),
         target: target_name.to_string(),
@@ -926,12 +928,13 @@ pub fn sync_os_tags_for_file(
             // Writing Windows/Finder properties can modify container metadata bytes; refresh identity and invalidate hashes
             if let Ok(fp) = capture_file_identity(path) {
                 let conn = db.lock_conn()?;
-                let _ = conn.execute(
+                conn.execute(
                     "UPDATE media_files SET size_bytes = ?1, mtime_ns = ?2, head_hash = ?3,
                             blake3_hash = NULL, sha256_hash = NULL, integrity_status = 'unverified', updated_at = ?4
                      WHERE file_key = ?5",
                     params![fp.size_bytes as i64, fp.mtime_ns, fp.head_hash, now, file_key],
-                );
+                )
+                .map_err(|e| format!("Failed to refresh media file identity after metadata write: {e}"))?;
             }
             let conn = db.lock_conn()?;
             conn.execute(

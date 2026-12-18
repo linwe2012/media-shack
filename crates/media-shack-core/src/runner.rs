@@ -261,7 +261,9 @@ pub fn run_ffmpeg_attempt_with_pid(
             if let (Some(pdir), Some(pbuf)) =
                 (params.preview_pipe_dir, params.preview_buffer.clone())
             {
-                let _ = std::fs::create_dir_all(pdir);
+                if let Err(e) = std::fs::create_dir_all(pdir) {
+                    eprintln!("[runner] failed to create preview pipe dir {}: {e}", pdir.display());
+                }
                 let fifo_path = pdir.join(format!("preview-{}.mkv.fifo", params.attempt_id));
                 let _ = std::fs::remove_file(&fifo_path);
                 if let Ok(c_fifo) = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes())

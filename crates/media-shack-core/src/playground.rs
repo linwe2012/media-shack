@@ -992,7 +992,9 @@ impl PlaygroundManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700));
+            if let Err(e) = std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)) {
+                eprintln!("[playground] failed to set permissions on runtime dir {}: {e}", runtime_dir.display());
+            }
         }
         let inner_ext = path
             .file_stem()
@@ -1011,7 +1013,9 @@ impl PlaygroundManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+            if let Err(e) = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)) {
+                eprintln!("[playground] failed to set permissions on playback cache {}: {e}", tmp_path.display());
+            }
         }
         std::fs::rename(&tmp_path, &out_path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
@@ -1057,7 +1061,9 @@ impl PlaygroundManager {
             }
         }
         let root = self.playground_root();
-        let _ = std::fs::create_dir_all(&root);
+        if let Err(e) = std::fs::create_dir_all(&root) {
+            eprintln!("[playground] failed to create playground root {}: {e}", root.display());
+        }
         if let Ok(json) = serde_json::to_vec(&updated_list) {
             let index_path = root.join("sessions.msenc");
             let _ = crate::cache_crypto::write_cache_file_atomic(
@@ -1096,7 +1102,11 @@ impl PlaygroundManager {
         let mut freed = 0u64;
         if root.exists() {
             freed = dir_size_bytes(&root);
-            let _ = std::fs::remove_dir_all(&root);
+            if let Err(e) = std::fs::remove_dir_all(&root) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[playground] failed to clear playground root {}: {e}", root.display());
+                }
+            }
         }
         if let Ok(mut st) = self.session.lock() {
             *st = None;
@@ -1316,7 +1326,9 @@ impl PlaygroundManager {
         on_update: Arc<dyn Fn(&PlaygroundSession) + Send + Sync>,
     ) {
         let session_dir = self.playground_root().join(&session_id);
-        let _ = std::fs::create_dir_all(&session_dir);
+        if let Err(e) = std::fs::create_dir_all(&session_dir) {
+            eprintln!("[playground] failed to create session dir {}: {e}", session_dir.display());
+        }
         prune_old_playground_sessions(&self.playground_root(), &session_id, retain_sessions);
 
         let orig_clip = session_dir.join("original_sample.mp4");

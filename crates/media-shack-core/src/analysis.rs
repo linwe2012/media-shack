@@ -84,7 +84,9 @@ pub struct CacheStats {
 
 pub fn analysis_cache_dir(db: &Database) -> PathBuf {
     let dir = db.app_data_dir.join("analysis_cache");
-    let _ = std::fs::create_dir_all(&dir);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("[analysis] failed to create analysis cache dir {}: {e}", dir.display());
+    }
     dir
 }
 
@@ -145,8 +147,13 @@ pub fn clear_analysis_cache(db: &Database) -> Result<u64, String> {
     let dir = analysis_cache_dir(db);
     let stats = get_cache_stats(db)?;
     if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("[analysis] failed to remove analysis cache dir {}: {e}", dir.display());
+            }
+        }
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Failed to recreate analysis cache dir: {e}"))?;
     }
     let conn = db.lock_conn()?;
     conn.execute("UPDATE media_files SET thumbnail_path = NULL", [])
@@ -491,8 +498,8 @@ pub fn extract_sampled_frames(
                     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 85);
                     enc.encode_image(&thumb_img.to_rgb8()).map_err(|e| e.to_string())?;
                     crate::cache_crypto::write_cache_file_atomic(&db.app_data_dir, &thumb_path, &buf, true)?;
-                } else {
-                    let _ = thumb_img.save(&thumb_path);
+                } else if let Err(e) = thumb_img.save(&thumb_path) {
+                    eprintln!("[analysis] failed to save thumbnail {}: {e}", thumb_path.display());
                 }
                 // Also populate the shared poster cache through the single atomic publisher
                 if media_type == "video" && cache_prefs.posters {

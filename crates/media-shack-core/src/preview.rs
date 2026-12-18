@@ -43,7 +43,9 @@ pub struct PreviewManager {
 impl PreviewManager {
     pub fn new(app_data_dir: &Path) -> Self {
         let preview_dir = app_data_dir.join("previews");
-        let _ = std::fs::create_dir_all(&preview_dir);
+        if let Err(e) = std::fs::create_dir_all(&preview_dir) {
+            eprintln!("[preview] failed to create preview directory {}: {e}", preview_dir.display());
+        }
         Self {
             preview_dir,
             sample_state: Arc::new(Mutex::new(None)),
@@ -228,7 +230,12 @@ impl PreviewManager {
         };
 
         let sample_folder = self.preview_dir.join(&job.id);
-        let _ = std::fs::create_dir_all(&sample_folder);
+        if let Err(e) = std::fs::create_dir_all(&sample_folder) {
+            eprintln!(
+                "[preview] failed to create sample preview directory {}: {e}",
+                sample_folder.display()
+            );
+        }
         let ext = job.recipe.container.ext();
         let orig_clip = sample_folder.join("original_sample.mp4");
         let enc_clip = sample_folder.join(format!("encoded_sample.{ext}"));

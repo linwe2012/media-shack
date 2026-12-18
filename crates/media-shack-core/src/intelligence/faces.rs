@@ -623,7 +623,8 @@ pub fn run_face_grouping_for_files(
         };
 
     let crops_dir = db.app_data_dir.join("library").join("face_crops");
-    let _ = std::fs::create_dir_all(&crops_dir);
+    std::fs::create_dir_all(&crops_dir)
+        .map_err(|e| format!("Failed to create face crops directory: {e}"))?;
     let mut new_observations = 0usize;
     let now = Utc::now().timestamp();
 
@@ -881,10 +882,11 @@ fn assign_face_to_group(
                 .map(|(a, b)| a * 0.85 + b * 0.15)
                 .collect();
             let norm_c = l2_normalize(blended);
-            let _ = conn.execute(
+            conn.execute(
                 "UPDATE face_groups SET centroid_blob = ?1, updated_at = ?2 WHERE id = ?3",
                 params![f32_slice_to_bytes(&norm_c), now, gid],
-            );
+            )
+            .map_err(|e| format!("Failed to update face group centroid: {e}"))?;
             return Ok(gid);
         }
     }
@@ -1029,11 +1031,12 @@ pub fn label_face_group(db: &Database, group_id: &str, label: &str) -> Result<()
         // Remove the anonymous `face:p-<short>` tag from those assets now that it has a real label
         let anon_tag = anonymous_face_tag_for_group(group_id);
         for aid in &ids {
-            let _ = conn.execute(
+            conn.execute(
                 "DELETE FROM media_tags
                  WHERE asset_id = ?1 AND tag_id IN (SELECT id FROM tags WHERE name = ?2)",
                 params![aid, anon_tag],
-            );
+            )
+            .map_err(|e| format!("Failed to remove anonymous face tag: {e}"))?;
         }
         ids
     };
@@ -1044,7 +1047,9 @@ pub fn label_face_group(db: &Database, group_id: &str, label: &str) -> Result<()
         } else {
             format!("person:{clean}")
         };
-        let _ = crate::organize::assign_tags_bulk(db, &asset_ids, &[named_tag], "face_group", 1.0);
+        if let Err(e) = crate::organize::assign_tags_bulk(db, &asset_ids, &[named_tag], "face_group", 1.0) {
+            eprintln!("[faces] failed to assign named face tag for group {group_id}: {e}");
+        }
     }
     Ok(())
 }
@@ -1117,7 +1122,11 @@ pub fn purge_all_biometric_data(db: &Database) -> Result<usize, String> {
         db.app_data_dir.join("analysis_cache").join("face_crops"),
     ] {
         if crops_dir.exists() {
-            let _ = std::fs::remove_dir_all(&crops_dir);
+            if let Err(e) = std::fs::remove_dir_all(&crops_dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("[faces] failed to remove face crops dir {}: {e}", crops_dir.display());
+                }
+            }
         }
     }
     let mut conn = db.lock_conn()?;

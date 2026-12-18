@@ -66,7 +66,8 @@ pub(crate) fn download_url_with_progress(
     on_progress: Option<&(dyn Fn(&ModelDownloadProgress) + Send + Sync)>,
 ) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create download directory {}: {e}", parent.display()))?;
     }
     use std::io::{Read, Write};
     let part = dest.with_extension("part");
