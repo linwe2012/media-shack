@@ -288,16 +288,69 @@ impl TabSetupSync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{EncodeRecipe, TabType, VideoCodec};
+    use crate::models::{
+        CleanupPolicy, EncodeRecipe, ErrorPolicy, OutputConfig, ProcessPriority, TabType,
+        ToolStatus, VideoCodec,
+    };
 
     fn sample_tab(id: &str, crf: u32, codec: VideoCodec) -> QueueTab {
-        let mut tab = QueueTab::default();
-        tab.id = id.to_string();
-        tab.tab_type = TabType::Encode;
-        tab.recipe = EncodeRecipe::archive_balanced_default();
-        tab.recipe.crf = crf;
-        tab.recipe.codec = codec;
-        tab
+        let mut recipe = EncodeRecipe::archive_balanced_default();
+        recipe.crf = crf;
+        recipe.codec = codec;
+        QueueTab {
+            id: id.to_string(),
+            name: format!("Queue {id}"),
+            tab_order: 0,
+            tab_type: TabType::Encode,
+            profile_id: None,
+            profile_name: None,
+            recipe,
+            priority: ProcessPriority::default(),
+            recursive_import: false,
+            destination_root: None,
+            output_config: OutputConfig::default(),
+            keep_awake: false,
+            error_policy: ErrorPolicy::default(),
+            min_savings_enabled: false,
+            min_savings_pct: 0.0,
+            min_savings_mb: 0.0,
+            cleanup_policy: CleanupPolicy::default(),
+            full_decode_verify: false,
+            is_running: false,
+            is_paused: false,
+            pause_after_current: false,
+            waiting_reason: None,
+        }
+    }
+
+    fn sample_meta(queues: Vec<QueueTab>) -> UiMetaSnapshot {
+        UiMetaSnapshot {
+            active_queue_id: queues.first().map(|q| q.id.clone()).unwrap_or_default(),
+            queues,
+            tab_job_summaries: HashMap::new(),
+            tab_meta: HashMap::new(),
+            job_decisions: HashMap::new(),
+            protected_sources: Vec::new(),
+            tab_dedupe_groups: HashMap::new(),
+            profiles: Vec::new(),
+            named_presets: Vec::new(),
+            volumes: Vec::new(),
+            tools: ToolStatus {
+                discovered: false,
+                capabilities: None,
+                error: None,
+                repair_hint: None,
+            },
+            active_progress: None,
+            active_progresses: Vec::new(),
+            suspended_job_ids: Vec::new(),
+            active_speed_history: Vec::new(),
+            power_assertion_active: false,
+            parallel_encode_limit: 1,
+            auto_retry_interrupted_jobs: false,
+            auto_resume_queue_on_launch: false,
+            jobs_revision: 0,
+        }
     }
 
     #[test]
@@ -341,11 +394,10 @@ mod tests {
         assert_eq!(qid, "q1");
         assert_eq!(popped_seq, seq1);
 
-        let mut meta = UiMetaSnapshot::default();
-        meta.queues = vec![
+        let mut meta = sample_meta(vec![
             sample_tab("q1", 24, VideoCodec::Hevc),
             sample_tab("q2", 24, VideoCodec::Hevc),
-        ];
+        ]);
         meta.queues[0].tab_type = TabType::Organize;
 
         sync.reconcile_meta(&mut meta);
