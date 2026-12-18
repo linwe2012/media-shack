@@ -650,11 +650,12 @@
   gap: 2px;
   box-sizing: border-box;
   height: 28px;
+  min-height: 28px;
   min-width: 0;
   max-width: 100%;
-  padding: 0 2px 0 8px;
-  border-radius: 7px;
-  border: 1px solid transparent;
+  padding: 0 3px 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
   background: var(--accent-soft);
   color: var(--accent-text);
   font-size: 11px;
@@ -671,7 +672,7 @@
   height: 100%;
   min-width: 0;
   padding-right: 3px;
-  border-radius: 5px;
+  border-radius: 999px;
 }
 
 .enc-chip-edit > span:first-child {
@@ -696,8 +697,8 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
   font-size: 14px;
   line-height: 1;
@@ -712,7 +713,7 @@
 /* Merged Unified Filter + Action Bar */
 .enc-unified-bar {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
@@ -738,10 +739,18 @@
 }
 
 .enc-unified-bar .enc-search-input,
+.enc-unified-bar .btn.btn-sm,
+.enc-unified-bar .btn-sm,
+.enc-unified-bar .counts-pill,
+.enc-unified-bar .enc-chip {
+  height: 28px;
+  min-height: 28px;
+  box-sizing: border-box;
+}
+
+.enc-unified-bar .enc-search-input,
 .enc-unified-bar .btn-sm,
 .enc-unified-bar .counts-pill {
-  height: 28px;
-  box-sizing: border-box;
   font-size: 12px;
 }
 

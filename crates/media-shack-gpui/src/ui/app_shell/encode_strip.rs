@@ -1766,17 +1766,22 @@ impl MediaShackApp {
                                 )),
                             )
                             .when(self.filter.codec_filter != CodecFilter::All, |el| {
-                                el.child(dismissible_pill(
-                                    "chip-clr-codec",
-                                    format!("Codec: {:?}", self.filter.codec_filter),
-                                    Palette::accent_soft(),
-                                    Palette::accent_text(),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.filter.codec_filter = CodecFilter::All;
-                                        this.rebuild_filtered_cache();
-                                        cx.notify();
-                                    }),
-                                ))
+                                el.child(
+                                    dismissible_pill(
+                                        "chip-clr-codec",
+                                        format!("Codec: {:?}", self.filter.codec_filter),
+                                        Palette::accent_soft(),
+                                        Palette::accent_text(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.filter.codec_filter = CodecFilter::All;
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .h(px(CTRL_BAR_HEIGHT))
+                                    .px(px(10.0))
+                                    .py(px(0.0)),
+                                )
                             })
                             .when(self.filter.size_min_mb > 0.0, |el| {
                                 let op = if self.filter.size_lt { "<" } else { "≥" };
@@ -1785,48 +1790,63 @@ impl MediaShackApp {
                                 } else {
                                     format!("Size: {op} {:.0} MB", self.filter.size_min_mb)
                                 };
-                                el.child(dismissible_pill(
-                                    "chip-clr-size",
-                                    lbl,
-                                    Palette::accent_soft(),
-                                    Palette::accent_text(),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.filter.size_min_mb = 0.0;
-                                        this.filter.size_input_text.clear();
-                                        this.rebuild_filtered_cache();
-                                        cx.notify();
-                                    }),
-                                ))
+                                el.child(
+                                    dismissible_pill(
+                                        "chip-clr-size",
+                                        lbl,
+                                        Palette::accent_soft(),
+                                        Palette::accent_text(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.filter.size_min_mb = 0.0;
+                                            this.filter.size_input_text.clear();
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .h(px(CTRL_BAR_HEIGHT))
+                                    .px(px(10.0))
+                                    .py(px(0.0)),
+                                )
                             })
                             .when(self.filter.bitrate_mbps > 0.0, |el| {
                                 let op = if self.filter.bitrate_lt { "<" } else { "≥" };
-                                el.child(dismissible_pill(
-                                    "chip-clr-br-num",
-                                    format!("Bitrate: {op} {:.1} Mbps", self.filter.bitrate_mbps),
-                                    Palette::accent_soft(),
-                                    Palette::accent_text(),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.filter.bitrate_mbps = 0.0;
-                                        this.filter.bitrate_input_text.clear();
-                                        this.rebuild_filtered_cache();
-                                        cx.notify();
-                                    }),
-                                ))
+                                el.child(
+                                    dismissible_pill(
+                                        "chip-clr-br-num",
+                                        format!("Bitrate: {op} {:.1} Mbps", self.filter.bitrate_mbps),
+                                        Palette::accent_soft(),
+                                        Palette::accent_text(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.filter.bitrate_mbps = 0.0;
+                                            this.filter.bitrate_input_text.clear();
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .h(px(CTRL_BAR_HEIGHT))
+                                    .px(px(10.0))
+                                    .py(px(0.0)),
+                                )
                             })
                             .when(self.filter.res_height > 0, |el| {
                                 let op = if self.filter.res_lt { "<" } else { "≥" };
-                                el.child(dismissible_pill(
-                                    "chip-clr-res",
-                                    format!("Res: {op} {}p", self.filter.res_height),
-                                    Palette::accent_soft(),
-                                    Palette::accent_text(),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.filter.res_height = 0;
-                                        this.filter.res_input_text.clear();
-                                        this.rebuild_filtered_cache();
-                                        cx.notify();
-                                    }),
-                                ))
+                                el.child(
+                                    dismissible_pill(
+                                        "chip-clr-res",
+                                        format!("Res: {op} {}p", self.filter.res_height),
+                                        Palette::accent_soft(),
+                                        Palette::accent_text(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.filter.res_height = 0;
+                                            this.filter.res_input_text.clear();
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .h(px(CTRL_BAR_HEIGHT))
+                                    .px(px(10.0))
+                                    .py(px(0.0)),
+                                )
                             })
                             .when(self.filter.dur_secs > 0, |el| {
                                 let op = if self.filter.dur_lt { "<" } else { "≥" };
@@ -1838,18 +1858,23 @@ impl MediaShackApp {
                                     } else {
                                         format!("Dur: {op} {}s", self.filter.dur_secs)
                                     };
-                                el.child(dismissible_pill(
-                                    "chip-clr-dur",
-                                    lbl,
-                                    Palette::accent_soft(),
-                                    Palette::accent_text(),
-                                    cx.listener(|this, _, _, cx| {
-                                        this.filter.dur_secs = 0;
-                                        this.filter.dur_input_text.clear();
-                                        this.rebuild_filtered_cache();
-                                        cx.notify();
-                                    }),
-                                ))
+                                el.child(
+                                    dismissible_pill(
+                                        "chip-clr-dur",
+                                        lbl,
+                                        Palette::accent_soft(),
+                                        Palette::accent_text(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.filter.dur_secs = 0;
+                                            this.filter.dur_input_text.clear();
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .h(px(CTRL_BAR_HEIGHT))
+                                    .px(px(10.0))
+                                    .py(px(0.0)),
+                                )
                             })
                             .children(self.filter.text_rules.iter().map(|rule| {
                                 let rid = rule.id;
@@ -1881,6 +1906,11 @@ impl MediaShackApp {
                                 } else {
                                     Palette::accent_soft()
                                 };
+                                let border_col = if has_err || is_exc {
+                                    Palette::danger()
+                                } else {
+                                    Palette::accent_border()
+                                };
                                 dismissible_pill(
                                     SharedString::from(format!("chip-clr-tr-{rid}")),
                                     chip_lbl,
@@ -1893,6 +1923,10 @@ impl MediaShackApp {
                                         cx.notify();
                                     }),
                                 )
+                                .h(px(CTRL_BAR_HEIGHT))
+                                .px(px(10.0))
+                                .py(px(0.0))
+                                .border_color(border_col)
                             })),
                     )
                     .child(

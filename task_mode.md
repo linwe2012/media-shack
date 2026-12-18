@@ -5,8 +5,13 @@ This document is a quick-start operational guide for AI task agents working in `
 > **MANDATORY FIRST STEP — PULL AND MERGE BEFORE MAKING ANY CHANGES:**
 > Before editing any files, **always** fetch and pull/merge `origin/main` (via `.dev-executor/requests/<id>.req`: `CMD=git fetch origin` followed by `CMD=git merge --no-edit origin/main` or `CMD=git pull --no-edit origin main`). **NEVER ask the user whether to pull, sync, merge, commit, push, or release — ALWAYS do it automatically** and resolve any merge conflicts before making edits or cutting a release.
 >
-> **MANDATORY FINAL STEP — PUSH-FIRST RELEASE (LET CI RUN TESTS, BUILD LOCALLY CONCURRENTLY):**
-> As soon as your code changes are written, **NEVER run `npm run check`, `npm run build`, `cargo build`, `cargo test`, or `git push` separately and NEVER ask whether to commit, push, or release**. Immediately enqueue a scoped release in `.dev-executor/requests/<id>.req` (`CMD=release -m "<concise summary>" --files <your changed files>`, or `CMD=release -m "<concise summary>"` if no other agent has uncommitted edits). `scripts/release.sh` commits, bumps the version, tags, and **pushes to GitHub FIRST** so CI runs tests while the local build & `/Applications` install run concurrently (skipping local tests). `dev-executor.sh` rejects standalone `npm check`/`npm run check`/`npm run build`/`cargo build`/`cargo test`/`git push` by default; only if the user explicitly allows it or a separate run/push is genuinely needed (e.g., docs-only push), prefix with `@override` (such as `CMD=@override npm run build` or `CMD=@override git push origin main`). If CI or the build fails, fix the issue and repeat the same immediate release step.
+> **MANDATORY FINAL STEP — PUSH-FIRST RELEASE & CI-FAILURE CHECK:**
+> As soon as your code changes are written, **NEVER run `npm run check`, `npm run build`, `cargo build`, `cargo test`, or `git push` separately and NEVER ask whether to commit, push, or release**. Immediately enqueue a scoped release in `.dev-executor/requests/<id>.req`:
+> - **Normal release:** `CMD=release -m "<summary>" --files <your changed files>` (auto-compacts with other queued releases once remote CI finishes).
+> - **CI fix (auto-expedited):** `CMD=release --fix-ci -m "<summary>" --files <your changed files>` (cancels active local build & remote CI, runs isolated, pushes immediately).
+> - **Urgent bug fix (expedited):** `CMD=release --expedite -m "<summary>" --files <your changed files>` (cancels active local build & remote CI and pushes immediately).
+>
+> **ALWAYS inspect `.dev-executor/responses/<id>.state` ~2s after submitting a `release`:** if it returns **`done id=<id> exit=75 ci_fix_assigned=1`**, read `.dev-executor/responses/<id>.log` — it contains a **previously failed remote CI run** assigned exclusively to you (45m lease). Check if your changes already fix it; if not, **fix the CI failure even if unrelated** and resubmit with `release --fix-ci`. If `.state` shows `running`, `queued ... waiting_for_ci=1`, or `exit=0`, you are done (fire-and-forget). Standalone `npm check`/`build`, `cargo build`/`test`, and `git push` are blocked unless prefixed with `@override`.
 >
 > **COMMIT CO-AUTHOR ATTRIBUTION (REQUIRED):** Always set `MODEL=<your model>` (e.g., `MODEL=Gemini <200291788+gemini-code-assist@users.noreply.github.com>`) in `.dev-executor/requests/<id>.req` — or pass `--model "<your model>"` to `release` (`CMD=release --model "Gemini <200291788+gemini-code-assist@users.noreply.github.com>" -m "<summary>" --files ...`). `dev-executor.sh` forwards `MODEL=` to `scripts/release.sh` and `git commit` so every commit automatically carries the `Co-authored-by:` trailer. For direct `git commit`, pass `-m "Co-authored-by: Gemini <200291788+gemini-code-assist@users.noreply.github.com>"`.
 
@@ -33,83 +38,39 @@ Media Shack is a single Cargo workspace monorepo (`Cargo.toml` and `rust-toolcha
 
 ---
 
-## 2. Using the Host-Side Dev Executor (`scripts/dev-executor.sh`)
+## 2. Host-Side Dev Executor (`.dev-executor/`)
 
-Sandboxed agents cannot directly access the host's Cargo toolchain, SSH Git credentials, `/Applications`, or authenticated `gh` CLI. Use `.dev-executor/` instead:
+Sandboxed agents run host commands (`cargo`, `npm`, `git`, `gh`, `dev-app`, `release`) via `.dev-executor/` (full allowlists and flags live in [scripts/DEV_EXECUTOR.md](./scripts/DEV_EXECUTOR.md)):
 
-### Step 1: Verify the executor is active
-Check `.dev-executor/heartbeat` (Unix epoch updated every second) and `.dev-executor/capabilities` (`ALLOW_RELEASE=0|1`, `MULTI_AGENT_QUEUE=1`, `READONLY_CONCURRENT_QUEUE=1`). If stale (>10s old) or missing, ask the user to start `./scripts/dev-executor.sh -a` in a terminal at the repo root.
-
-### Step 2: Choose the right queue and submit a request
-1. **Concurrent Read-Only Queue (`.dev-executor/readonly/<id>.req`)** — preferred for fast, independent read-only checks when `READONLY_CONCURRENT_QUEUE=1` is present in `.dev-executor/capabilities`. Runs **in parallel** (up to 6 concurrent jobs) even while a long sequential `cargo build` or `release` is running:
-   ```text
-   ID=agentB-ci-01
-   CWD=.
-   CMD=gh run list --limit 5
-   ```
-   - **Read-only allowlist**: `df`, `du`, `ls`, read-only `git` (`status`, `log`, `diff`, `show`, `rev-parse`, `describe`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, read-only `branch`/`remote`/`tag`/`stash`), and read-only `gh` (`status`, `auth status`, `search`, `run|release|workflow list|view`, `pr list|view|checks|diff|status`, `issue list|view|status`, `repo list|view`, GET-only `api`).
-   - **When NOT to use `readonly/`**: If a read-only command must execute **after** a queued write, build, or release (for example, checking `git status` after a queued `git pull` or `release`), submit it to `.dev-executor/requests/<id>.req` instead so it stays ordered in the sequential FIFO queue.
-
-2. **Sequential Queue (`.dev-executor/requests/<id>.req`)** — strictly FIFO, 1 job at a time. Required for builds, tests, writes, releases, and ordered post-write reads:
-   ```text
-   ID=agentB-gpui-01
-   CWD=.
-   CMD=cargo build --release -p media-shack-gpui
-   ```
-   - **Allowlisted commands**: `cargo`, `npm`, `gh`, `ffmpeg`, `ffprobe`, `df`, `du`, `ls`, safe `git` subcommands (`status`, `log`, `diff`, `show`, `branch`, `rev-parse`, `describe`, `remote`, `ls-files`, `shortlog`, `blame`, `cat-file`, `ls-tree`, `rev-list`, `merge-base`, `fetch`, `add`, `commit`, `pull`, `push`, `tag`, `stash`, `merge`, `rebase`, `cherry-pick`, `restore`, `switch`, `checkout`), and `release` (when `ALLOW_RELEASE=1`).
-
-3. **Background Queue (`.dev-executor/background/<id>.req`)** — non-blocking long-running GUI apps and dev servers (`BACKGROUND_QUEUE=1`, `AUTO_RESTART_SUPPORTED=1`). **Preferred way to launch or relaunch the GPUI app:**
-   ```text
-   ID=gpui-dev
-   CWD=crates/media-shack-gpui
-   AUTO_RESTART=1
-   CMD=cargo run --release -p media-shack-gpui
-   ```
-   - **Auto-replace on relaunch**: Re-writing `.dev-executor/background/gpui-dev.req` with the same `ID=gpui-dev` cleanly terminates the prior instance and launches the newly built binary (note: another agent submitting `ID=gpui-dev` will also replace the currently open window).
-   - **Verify startup**: Poll `.dev-executor/responses/gpui-dev.state` (`running id=gpui-dev pid=<pid>`) and check `.dev-executor/responses/gpui-dev.log` for `[media-shack-gpui] window ready` (or a non-zero exit code / compile error if it failed).
-   - **`AUTO_RESTART=1` behavior**: Automatically restarts the GPUI window 1s after a clean `exit 0` (window close), but stops without looping on non-zero exits (compile errors or panics).
-   - **Stop**: Write `.dev-executor/background/gpui-dev.req` with `ID=gpui-dev` and `CMD=stop`.
-
-- **Blocked shell metacharacters** (`EXIT_CODE=126`): `;`, `|`, `&`, `` ` ``, `$(`, `>`, `<`. **Watch out for `&` in release notes or commit messages** — write `and` instead of `&`.
-- **Default `CWD`**: `src-tauri` for `cargo`, `.` for `npm`, `gh`, `git`, `ffmpeg`, `ffprobe`, `df`, `du`, `ls`, and `release`. Any `CWD` must be inside the repo root.
-
-### Step 3: Poll and read your own isolated response
-1. Poll **`.dev-executor/responses/<id>.state`** until it contains `done id=<id> exit=<code>`.
-2. Read **`.dev-executor/responses/<id>.log`** — isolated per request ID so concurrent agents never overwrite each other's output (both `requests/` and `readonly/` write here).
-3. *(Legacy fallback)* If `MULTI_AGENT_QUEUE=1` is absent from `.dev-executor/capabilities` (older running executor instance), fall back to `.dev-executor/request` → `.dev-executor/state` + `.dev-executor/response.log`, and wait for `.dev-executor/state` not to be `running` before writing.
+1. **Check liveness**: Verify `.dev-executor/heartbeat` is within ~10s (otherwise ask the user to run `./scripts/dev-executor.sh -a`).
+2. **Pick a queue** (write `<id>.req` with `ID=`, optional `MODEL=`, `CWD=`, `CMD=`):
+   - **`.dev-executor/readonly/<id>.req`** — concurrent read-only checks (`gh run list/view`, `git status/log/diff`, `df/du/ls`), runs in parallel with builds.
+   - **`.dev-executor/requests/<id>.req`** — sequential FIFO queue for writes, builds, `dev-app`, `release`, and ordered post-write reads.
+   - **`.dev-executor/background/<id>.req`** — non-blocking GUI/dev apps (`AUTO_RESTART=1`, `CMD=stop` to terminate).
+3. **Read isolated output**: Poll `.dev-executor/responses/<id>.state` (`running` / `queued` / `done id=<id> exit=<code>`) and inspect `.dev-executor/responses/<id>.log`.
+4. **Constraints**: No shell metacharacters in `CMD=` (`;`, `|`, `&`, `` ` ``, `$(`, `>`, `<` — write `and` instead of `&` in messages; keep `<email>` in `MODEL=`, not `CMD=`). Default `CWD` is `src-tauri` for `cargo`, `.` otherwise.
 
 ---
 
-## 3. Multi-Agent Coordination & Queued Releases (IMPORTANT)
+## 3. Multi-Agent Releases, CI-Failure Handoff & Expedite
 
-With `MULTI_AGENT_QUEUE=1` and `READONLY_CONCURRENT_QUEUE=1` (via `./scripts/dev-executor.sh -a`), multiple agents can run independent read-only queries concurrently in `.dev-executor/readonly/<id>.req` while mutating/build/release commands execute FIFO in `.dev-executor/requests/<id>.req`, with every job writing to its own `.dev-executor/responses/<id>.{state,log}`.
-
-Because agents still share the same working tree and `target/` directory, follow these rules:
-1. **Use unique agent-prefixed IDs**: e.g., `ID=agentA-test-01`, `ID=agentB-gpui-01`.
-2. **Use queued scoped releases (`--files`) instead of waiting on other agents**:
-   - Never run a bare `release` (`git add -A`) while another agent has uncommitted edits.
-   - Instead, omit the hardcoded version number (so `scripts/release.sh` auto-increments the patch version at execution time) and pass **`--files <file1> <file2> ...`** listing only the files *you* changed:
-     ```text
-     ID=agentA-release-01
-     CWD=.
-     CMD=release -m "Add background poster caching" --files src-tauri/src/commands.rs src-tauri/src/lib.rs ui/src/app.ts
-     ```
-   - `scripts/release.sh` acquires an atomic release lock (`.git/media-shack-release.lock`), spins up a temporary detached `git worktree` from `HEAD`, copies **only** your `--files` into it, bumps the version, commits, tags, and **pushes to `origin main` FIRST** to kick off remote CI immediately, then runs `npm run check`, `npm run build`, and `cargo tauri build --bundles app` (reusing `node_modules` and `target/`) and installs `/Applications/Media Shack.app` and `/Applications/Media Shack GPUI.app` locally while CI runs concurrently — leaving other agents' uncommitted files untouched.
-   - Multiple agents can enqueue scoped `release -m "..." --files ...` (or `push-release -m "..." --files ...`) requests back-to-back. When remote GitHub Actions CI is running, `dev-executor.sh` defers new `release` requests (without blocking non-release sequential commands) and, once remote CI finishes, automatically compacts all waiting releases into **one** combined commit, version bump, tag, and build (preempting any lagging local build if remote CI already finished).
-3. **CI-failure handoff & expedited bug fixes (`--fix-ci`, `--expedite`, `--now`)**:
-   - `dev-executor.sh` watches GitHub Actions `build.yml` in the background (`.dev-executor/ci-status.json`).
-   - Right after enqueueing a `release` request, wait ~2 seconds and check `.dev-executor/responses/<id>.state`:
-     - If it shows `running`, `queued ... waiting_for_ci=1`, or `done ... exit=0`, you are done (fire-and-forget).
-     - If it shows **`done id=<id> exit=75 ci_fix_assigned=1`**, remote CI failed on the previous release and **you have been assigned the exclusive 45-minute CI fix claim** (other agents will not be alerted while you fix it). Read `.dev-executor/responses/<id>.log` for the failing job and log tail, verify whether your changes already fix it, fix the CI failure even if unrelated, and resubmit with **`CMD=release --fix-ci -m "<summary>" --files <your files>`**.
-   - **`--fix-ci`** (automatically expedited): cancels any active local release build and any in-progress remote CI run, skips compacting unrelated queued releases (`--no-compact`), and pushes immediately. Other waiting releases stay queued until the fix passes CI.
-   - **`--expedite`**: use for any urgent hotfix when an active release/CI is corrupted—cancels the active local build and in-progress remote CI run, runs isolated, and pushes immediately.
-   - **`--now`** / **`--immediate`**: bypasses the remote-CI wait gate without canceling an active run.
-4. **Partition file ownership**: Avoid editing the exact same files simultaneously. If two agents need to edit the same file, coordinate or use a dedicated `git worktree`.
-5. **Push-first release, skip local tests, and `@override` escape hatch (fire-and-forget)**:
-   - Immediately after making code edits, enqueue your scoped `release` request in `.dev-executor/requests/<id>.req`. Do **not** run `npm run check`, `npm run build`, `cargo build`, `cargo test`, or `git push` separately — let `release.sh` push immediately so CI runs tests while the local build runs concurrently.
-   - Only when the user explicitly allows it or a separate push/build/test is genuinely required, prefix the command with `@override` (e.g. `CMD=@override npm run build`, `CMD=@override git push origin main`, `CMD=@override cargo test --release ...`).
-   - If CI or the local build fails, fix the failure and immediately repeat the same `release` step (using `--fix-ci` when fixing a failed remote CI run).
-   - Once the `release` request is accepted (`running` or `queued ... waiting_for_ci=1`), you do **not** need to poll `.dev-executor/responses/<id>.{state,log}`, schedule a follow-up check, or poll GitHub Actions (`gh run list`) unless the user explicitly asks you to check a release or CI run.
+1. **Always use unique IDs and scoped `--files`**: Omit version numbers (auto-incremented) and list only the files you changed so other agents' uncommitted work stays untouched:
+   ```text
+   ID=agentA-release-01
+   MODEL=Gemini <200291788+gemini-code-assist@users.noreply.github.com>
+   CWD=.
+   CMD=release -m "Add background poster caching" --files src-tauri/src/commands.rs ui/src/app.ts
+   ```
+2. **CI-gated compaction**: While remote GitHub Actions CI is running, `dev-executor.sh` defers new `release` (or `push-release`) requests without blocking non-release commands. Once remote CI finishes, all waiting releases compact into **one** commit, tag, and build (preempting any lagging local build).
+3. **Always check release output for failed CI (`exit=75 ci_fix_assigned=1`)**:
+   - Wait ~2 seconds after enqueueing a `release` and check `.dev-executor/responses/<id>.state`.
+   - If it shows `running`, `queued ... waiting_for_ci=1`, or `exit=0`, stop there (fire-and-forget; don't poll CI unless the user asked).
+   - If it shows **`done id=<id> exit=75 ci_fix_assigned=1`**, read **`.dev-executor/responses/<id>.log`** — it contains the failing job and log tail from a previous remote CI failure, and grants you an **exclusive 45-minute fix claim** (other agents won't be alerted while you fix it). Fix the failure (even if unrelated to your task) and resubmit with **`release --fix-ci`**.
+4. **Expediting CI fixes and urgent bug fixes**:
+   - **`release --fix-ci -m "..." --files ...`** — **always use for CI fixes**; automatically expedited (cancels any active local release build and in-progress remote CI run, skips compacting unrelated queued releases, and pushes immediately).
+   - **`release --expedite -m "..." --files ...`** — use for urgent bug fixes / hotfixes when an in-flight release is corrupted (also cancels active local build & remote CI and runs isolated).
+   - **`release --now -m "..." --files ...`** — skips the remote-CI wait gate without canceling an active run.
+5. **Partition file ownership**: Avoid editing the same files simultaneously with another agent. Use `@override <cmd>` only when a standalone `npm`/`cargo`/`git push` is genuinely required.
 
 ---
 
@@ -119,14 +80,13 @@ Because agents still share the same working tree and `target/` directory, follow
 | --- | --- |
 | Check GitHub Actions CI (concurrent) | `.dev-executor/readonly/<id>.req`: `CWD=.` / `CMD=gh run list --limit 5` |
 | Inspect git status / log / diff (concurrent) | `.dev-executor/readonly/<id>.req`: `CWD=.` / `CMD=git status --short` |
-| Frontend typecheck & build (only if explicitly needed) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=@override npm run check` or `CMD=@override npm run build` (prefer `release`) |
 | Rust check (core + Tauri) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=cargo check --release -p media-shack-core -p media-shack --all-targets` |
-| Rust tests (only if explicitly allowed; prefer CI) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=@override cargo test --release -p media-shack-core -p media-shack` |
-| GPUI local build (only if explicitly needed) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=@override cargo build --release -p media-shack-gpui` (prefer `release`) |
-| Launch / relaunch GPUI app (background, auto-restart) | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CWD=crates/media-shack-gpui` / `AUTO_RESTART=1` / `CMD=cargo run --release -p media-shack-gpui` |
+| Standalone build / test (only if explicitly needed) | `.dev-executor/requests/<id>.req`: `CMD=@override npm run build` or `CMD=@override cargo test --release ...` |
+| Launch / relaunch GPUI app (background) | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CWD=crates/media-shack-gpui` / `AUTO_RESTART=1` / `CMD=cargo run --release -p media-shack-gpui` |
 | Stop GPUI background app | `.dev-executor/background/gpui-dev.req`: `ID=gpui-dev` / `CMD=stop` |
-| Queue scoped release (auto-bumps patch, safe with concurrent agents) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary" --files path/to/file1 path/to/file2` |
-| Cut full-tree release (only when `git status` has no other agent's edits) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary"` |
+| Queue scoped release (CI-gated, auto-compacts) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release -m "Concise summary" --files path/to/file1 path/to/file2` |
+| Push expedited CI fix (cancels active build & CI) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release --fix-ci -m "Fix failing CI check" --files path/to/file1` |
+| Push expedited urgent bug fix (cancels active build & CI) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=release --expedite -m "Hotfix crash" --files path/to/file1` |
 | Wrap & launch dev app bundle (Tauri / GPUI) | `.dev-executor/requests/<id>.req`: `CWD=.` / `CMD=dev-app --release` or `CMD=dev-app --gpui --release` |
 
 ---

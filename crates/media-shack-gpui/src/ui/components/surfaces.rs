@@ -121,17 +121,20 @@ pub fn dismissible_pill(
         .tab_index(0)
         .flex()
         .items_center()
-        .gap(px(4.0))
-        .px(px(7.0))
+        .gap(px(5.0))
+        .px(px(9.0))
         .py(px(3.0))
         .rounded_full()
+        .border_1()
+        .border_color(Palette::accent_border())
         .cursor_pointer()
         .bg(bg)
         .text_xs()
+        .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .on_click(on_dismiss)
         .child(label_str)
-        .child(lucide_icon(IconName::X, 10.0, fg))
+        .child(lucide_icon(IconName::X, 10.5, fg))
 }
 
 /// Compact accent pill badge used for metrics (PSNR/SSIM/VMAF, etc.).
