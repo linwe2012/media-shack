@@ -27,6 +27,7 @@
   class QueueRowState {
     readonly id: string;
     data: EncodeQueueRow = $state.raw({} as EncodeQueueRow);
+    progress: EncodeQueueRow['progress'] = $state.raw(null);
     private flags = $state(0);
 
     constructor(data: EncodeQueueRow) {
@@ -36,6 +37,7 @@
 
     replace(data: EncodeQueueRow) {
       this.data = data;
+      this.progress = data.progress;
       this.flags = (data.visible ? VISIBLE : 0)
         | (data.checked ? CHECKED : 0)
         | (data.selected ? SELECTED : 0);
@@ -183,12 +185,15 @@
   }
 
   export function updateProgress(id: string, progress: EncodeQueueRow['progress']): void {
-    updateRow(id, { progress });
+    const row = rowsById.get(id);
+    if (row) row.progress = progress;
   }
 
   export function updateRow(id: string, patch: Partial<EncodeQueueRow>): void {
     const row = rowsById.get(id);
-    if (row) row.data = { ...row.data, ...patch };
+    if (!row) return;
+    if ('progress' in patch) row.progress = patch.progress ?? null;
+    row.data = { ...row.data, ...patch };
   }
 
   export function updateVisibility(visibleIds: Set<string>, state: EncodeQueueSurfaceState): void {
@@ -461,7 +466,7 @@
     <div class="tc-gallery-grid" bind:clientWidth={galleryGridWidth} style:grid-template-columns={galleryCols > 0 ? `repeat(${galleryCols}, minmax(0, 1fr))` : undefined}>
       {#each rows as state (state.id)}
         {@const row = state.data}
-        {@const progress = row.progress}
+        {@const progress = state.progress}
         {#if state.visible}
           {#if row.placeholder}
             <div class="tc-gallery-card tc-gallery-skeleton" aria-hidden="true">
@@ -508,7 +513,7 @@
                   {/if}
                 </div>
                 {#if row.posterUrl}
-                  <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+                  <img src={row.posterUrl} alt="" loading="lazy" onload={onThumbLoad} onerror={onThumbError} />
                 {/if}
                 <label class="tc-card-chk" title={row.selectable ? `Select ${row.name}` : 'Already queued'}>
                   <input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} onclick={(event) => { lastCheckboxShiftKey = event.shiftKey; }} onchange={(event) => { const shift = lastCheckboxShiftKey; lastCheckboxShiftKey = false; props.onToggleSelection(row.id, event.currentTarget.checked, shift); }} />
@@ -625,7 +630,7 @@
     {#each group as state, rowInGroupIndex (state.id)}
       {@const row = state.data}
       {@const rowNum = row.slotIndex != null ? row.slotIndex + 1 : groupIndex * 200 + rowInGroupIndex + 1}
-      {@const progress = row.progress}
+      {@const progress = state.progress}
       {#if row.placeholder}
       <tr class="tc-row tc-placeholder-row" class:tc-compact-row={compact} aria-hidden="true">
         <td class="col-chk"><span class="ms-skel-box"></span></td>
@@ -665,7 +670,7 @@
                 {/if}
               </div>
               {#if row.posterUrl}
-                <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+                <img src={row.posterUrl} alt="" loading="lazy" onload={onThumbLoad} onerror={onThumbError} />
               {/if}
             </div>
           </td>

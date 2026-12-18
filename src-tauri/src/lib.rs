@@ -46,6 +46,7 @@ pub fn run() {
             let state = ctx.app_handle().state::<AppState>();
             let raw_path = req.uri().path().trim_start_matches('/');
             let decoded = percent_decode(raw_path);
+            let is_poster = decoded.starts_with("poster/");
             let target_file: Option<PathBuf> = if let Some(job_id) = decoded.strip_prefix("poster/") {
                 let jid = job_id.split('/').next().unwrap_or("");
                 commands::resolve_job_poster_path(
@@ -154,13 +155,15 @@ pub fn run() {
                                     .unwrap();
                             }
                         }
-                        return tauri::http::Response::builder()
+                        let mut resp = tauri::http::Response::builder()
                             .status(200)
                             .header("Content-Type", mime)
                             .header("Accept-Ranges", "bytes")
-                            .header("Content-Length", total_len.to_string())
-                            .body(bytes)
-                            .unwrap();
+                            .header("Content-Length", total_len.to_string());
+                        if is_poster {
+                            resp = resp.header("Cache-Control", "public, max-age=31536000, immutable");
+                        }
+                        return resp.body(bytes).unwrap();
                     }
                 } else if let Ok(mut file) = std::fs::File::open(&file_path) {
                     if let Ok(meta) = file.metadata() {
@@ -227,13 +230,15 @@ pub fn run() {
                                     .body(buf)
                                     .unwrap();
                             }
-                            return tauri::http::Response::builder()
+                            let mut resp = tauri::http::Response::builder()
                                 .status(200)
                                 .header("Content-Type", mime)
                                 .header("Accept-Ranges", "bytes")
-                                .header("Content-Length", buf.len().to_string())
-                                .body(buf)
-                                .unwrap();
+                                .header("Content-Length", buf.len().to_string());
+                            if is_poster {
+                                resp = resp.header("Cache-Control", "public, max-age=31536000, immutable");
+                            }
+                            return resp.body(buf).unwrap();
                         }
                     }
                 }
