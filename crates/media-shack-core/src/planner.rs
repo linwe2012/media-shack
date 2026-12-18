@@ -1949,22 +1949,30 @@ pub(crate) fn resolve_destination_path_with_reserved_prefix(
     Ok(fallback)
 }
 
-/// Derive destination root from an existing job's destination path by stripping
-/// the mirrored relative directory components of `source_rel_path`.
+/// Derive destination root from an existing job's destination path.
+/// For legacy mirrored layouts, strips the trailing mirrored `source_rel_path`
+/// directory suffix; for the flat per-tab default layout, returns `dest_path.parent()`.
 pub fn derive_destination_root_from_job(dest_path: &Path, source_rel_path: &Path) -> PathBuf {
-    let mut root = dest_path
+    let root = dest_path
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     if let Some(rel_parent) = source_rel_path.parent() {
-        let depth = rel_parent
-            .components()
-            .filter(|c| matches!(c, Component::Normal(_)))
-            .count();
-        for _ in 0..depth {
-            if !root.pop() {
-                break;
+        let mut sanitized_rel_dir = PathBuf::new();
+        for comp in rel_parent.components() {
+            if let Component::Normal(seg) = comp {
+                sanitized_rel_dir.push(sanitize_path_segment(&seg.to_string_lossy()));
             }
+        }
+        if !sanitized_rel_dir.as_os_str().is_empty() && root.ends_with(&sanitized_rel_dir) {
+            let mut stripped = root.clone();
+            let depth = sanitized_rel_dir.components().count();
+            for _ in 0..depth {
+                if !stripped.pop() {
+                    return root;
+                }
+            }
+            return stripped;
         }
     }
     root

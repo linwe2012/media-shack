@@ -74,7 +74,7 @@ struct FrameCacheSnapshot {
     budget_capped: bool,
 }
 
-struct PlaygroundFrameCache {
+pub(in crate::ui) struct PlaygroundFrameCache {
     session_id: String,
     duration_secs: f64,
     budget_bytes: u64,

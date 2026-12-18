@@ -8,7 +8,7 @@ pub(crate) use file_ops::{staged_output_info, staged_path_for_reveal, BatchPubli
 pub(crate) use enqueue::{dequeue_jobs_with_progress_in_db, enqueue_jobs_in_db_with_start};
 pub(crate) use removal_progress::RemovalTracker;
 pub(crate) use file_ops::{
-    delete_single_job_output_with_progress, replace_original_with_progress, replace_selected_output_with_progress,
+    delete_single_job_output_with_progress, replace_selected_output_with_progress,
     revert_single_job_with_progress,
 };
 #[cfg(test)]

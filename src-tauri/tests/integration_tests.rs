@@ -392,7 +392,7 @@ fn unit_planner_reserved_names_and_stem_preservation() {
         &recipe,
         &mut reserved,
     );
-    assert_eq!(out1, PathBuf::from("/dest/Trip/day1.walk.hevc.mkv"));
+    assert_eq!(out1, PathBuf::from("/dest/day1.walk.hevc.mkv"));
     // Case-insensitive collision produces numbered free name
     let out2 = resolve_destination_path(
         Path::new("/src/Trip/DAY1.WALK.mov"),
@@ -401,9 +401,16 @@ fn unit_planner_reserved_names_and_stem_preservation() {
         &recipe,
         &mut reserved,
     );
-    assert_eq!(out2, PathBuf::from("/dest/Trip/DAY1.WALK.hevc (1).mkv"));
+    assert_eq!(out2, PathBuf::from("/dest/DAY1.WALK.hevc (1).mkv"));
     assert_eq!(
         derive_destination_root_from_job(&out1, Path::new("Trip/day1.walk.mov")),
+        PathBuf::from("/dest")
+    );
+    assert_eq!(
+        derive_destination_root_from_job(
+            Path::new("/dest/Trip/day1.walk.hevc.mkv"),
+            Path::new("Trip/day1.walk.mov"),
+        ),
         PathBuf::from("/dest")
     );
 
