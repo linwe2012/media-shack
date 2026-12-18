@@ -153,6 +153,9 @@ impl MediaShackApp {
                         _ => MetricBarKind::Size,
                     };
                 }
+                if let Some(gs) = obj.get("gallery_card_size").and_then(|v| v.as_str()) {
+                    self.transcode.gallery_card_size = GalleryCardSize::from_str(gs);
+                }
                 if let Some(v) = obj.get("queue_view_active").and_then(|v| v.as_bool()) {
                     self.transcode.queue_view_active = v;
                 }
@@ -371,6 +374,7 @@ impl MediaShackApp {
                 "filters_drawer_open": self.filter.filters_drawer_open,
                 "view_display_mode": view_mode_str,
                 "metric_bar_kind": metric_bar_str,
+                "gallery_card_size": self.transcode.gallery_card_size.as_str(),
                 "queue_view_active": self.transcode.queue_view_active,
                 "stats_view_active": self.transcode.stats_view_active,
                 "show_row_num_col": self.transcode.show_row_num_col,
@@ -2968,6 +2972,7 @@ impl MediaShackApp {
                                     .px(px(7.0))
                                     .rounded(px(CTRL_BAR_INNER_RADIUS))
                                     .cursor_pointer()
+                                    .tooltip(shell_tooltip("List view"))
                                     .bg(
                                         if !self.transcode.stats_view_active
                                             && self.transcode.view_display_mode == ViewDisplayMode::List
@@ -2985,6 +2990,9 @@ impl MediaShackApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.transcode.stats_view_active = false;
                                         this.transcode.view_display_mode = ViewDisplayMode::List;
+                                        this.transcode.metric_bar_menu_open = false;
+                                        this.transcode.columns_menu_open = false;
+                                        this.persist_ui_filters();
                                         this.ensure_posters_warmed_for_active_tab(cx);
                                         cx.notify();
                                     }))
@@ -3010,6 +3018,7 @@ impl MediaShackApp {
                                     .px(px(7.0))
                                     .rounded(px(CTRL_BAR_INNER_RADIUS))
                                     .cursor_pointer()
+                                    .tooltip(shell_tooltip("Gallery view"))
                                     .bg(
                                         if !self.transcode.stats_view_active
                                             && self.transcode.view_display_mode == ViewDisplayMode::Gallery
@@ -3027,6 +3036,9 @@ impl MediaShackApp {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.transcode.stats_view_active = false;
                                         this.transcode.view_display_mode = ViewDisplayMode::Gallery;
+                                        this.transcode.metric_bar_menu_open = false;
+                                        this.transcode.columns_menu_open = false;
+                                        this.persist_ui_filters();
                                         this.ensure_posters_warmed_for_active_tab(cx);
                                         cx.notify();
                                     }))
@@ -3052,6 +3064,7 @@ impl MediaShackApp {
                                     .px(px(8.0))
                                     .rounded(px(CTRL_BAR_INNER_RADIUS))
                                     .cursor_pointer()
+                                    .tooltip(shell_tooltip("Graph & Stats"))
                                     .text_xs()
                                     .font_weight(if self.transcode.stats_view_active {
                                         FontWeight::SEMIBOLD
@@ -3075,6 +3088,9 @@ impl MediaShackApp {
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.transcode.stats_view_active = true;
+                                        this.transcode.metric_bar_menu_open = false;
+                                        this.transcode.columns_menu_open = false;
+                                        this.persist_ui_filters();
                                         cx.notify();
                                     }))
                                     .child(lucide_icon(

@@ -83,6 +83,7 @@ struct TableView {
     columns: [bool; 8],
     video_widths: VideoListColWidths,
     metric: MetricBarKind,
+    gallery_size: GalleryCardSize,
     queue: bool,
     stats: bool,
     list: UniformListScrollHandle,
@@ -263,6 +264,7 @@ impl MediaShackApp {
             ],
             video_widths: mem::take(&mut t.video_col_widths),
             metric: mem::replace(&mut t.metric_bar_kind, MetricBarKind::Size),
+            gallery_size: mem::replace(&mut t.gallery_card_size, GalleryCardSize::Medium),
             queue: mem::take(&mut t.queue_view_active),
             stats: mem::take(&mut t.stats_view_active),
             list: mem::replace(&mut t.scroll_handle, UniformListScrollHandle::new()),
@@ -323,6 +325,7 @@ impl MediaShackApp {
             ] = state.columns;
             t.video_col_widths = state.video_widths;
             t.metric_bar_kind = state.metric;
+            t.gallery_card_size = state.gallery_size;
             t.queue_view_active = state.queue;
             t.stats_view_active = state.stats;
             t.scroll_handle = state.list;

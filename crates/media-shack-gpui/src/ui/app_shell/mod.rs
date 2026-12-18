@@ -970,6 +970,8 @@ impl MediaShackApp {
                 columns_menu_open: false,
                 metric_bar_kind: MetricBarKind::Size,
                 metric_bar_menu_open: false,
+                gallery_card_size: GalleryCardSize::Medium,
+                gallery_viewport_width: 0.0,
                 scroll_handle: UniformListScrollHandle::new(),
                 gallery_scroll_handle: UniformListScrollHandle::new(),
                 crf_slider,

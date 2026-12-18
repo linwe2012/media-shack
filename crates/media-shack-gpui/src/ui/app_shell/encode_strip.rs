@@ -40,12 +40,6 @@ impl MediaShackApp {
         prefix: &'static str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let current_icon = match self.transcode.metric_bar_kind {
-            MetricBarKind::Size => IconName::Database,
-            MetricBarKind::Bitrate => IconName::Activity,
-            MetricBarKind::Duration => IconName::Clock,
-            MetricBarKind::Off => IconName::X,
-        };
         let opts = [
             (MetricBarKind::Size, "Size", IconName::Database),
             (MetricBarKind::Bitrate, "Bitrate", IconName::Activity),
@@ -61,6 +55,7 @@ impl MediaShackApp {
                 )
                 .gap(px(3.0))
                 .px(px(8.0))
+                .tooltip(shell_tooltip("Gallery settings"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.transcode.metric_bar_menu_open = !this.transcode.metric_bar_menu_open;
                     if this.transcode.metric_bar_menu_open {
@@ -70,7 +65,7 @@ impl MediaShackApp {
                     cx.notify();
                 }))
                 .child(lucide_icon(
-                    current_icon,
+                    IconName::Settings,
                     13.0,
                     if self.transcode.metric_bar_menu_open {
                         Palette::accent_text()
@@ -91,10 +86,68 @@ impl MediaShackApp {
             .when(self.transcode.metric_bar_menu_open, |el| {
                 el.child(
                     deferred(
-                        dropdown_menu_surface(138.0)
+                        dropdown_menu_surface(186.0)
                             .absolute()
                             .top(px(CTRL_BAR_HEIGHT + 4.0))
                             .right_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(dropdown_menu_header("CARD SIZE"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .children(GalleryCardSize::ALL.into_iter().map(|size| {
+                                        let active = self.transcode.gallery_card_size == size;
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "{prefix}-gal-sz-{}",
+                                                size.as_str()
+                                            )))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_1()
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .border_1()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .bg(if active {
+                                                Palette::accent_soft()
+                                            } else {
+                                                Palette::surface_elevated()
+                                            })
+                                            .border_color(if active {
+                                                Palette::accent_border()
+                                            } else {
+                                                Palette::border()
+                                            })
+                                            .text_color(if active {
+                                                Palette::accent_text()
+                                            } else {
+                                                Palette::text()
+                                            })
+                                            .when(!active, |b| {
+                                                b.hover(|s| s.bg(Palette::hover_bg()))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.transcode.gallery_card_size = size;
+                                                this.persist_ui_filters();
+                                                cx.notify();
+                                            }))
+                                            .child(size.short_label())
+                                    })),
+                            )
+                            .child(div().h(px(1.0)).bg(Palette::border()).my(px(4.0)))
+                            .child(dropdown_menu_header("BOTTOM BAR"))
                             .children(opts.into_iter().map(|(kind, label, icon)| {
                                 let active = self.transcode.metric_bar_kind == kind;
                                 div()
@@ -1859,19 +1912,28 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .rounded(px(CTRL_BAR_INNER_RADIUS))
                                             .cursor_pointer()
+                                            .tooltip(shell_tooltip("List view"))
                                             .bg(
-                                                if self.transcode.view_display_mode == ViewDisplayMode::List {
+                                                if !self.transcode.stats_view_active
+                                                    && self.transcode.view_display_mode
+                                                        == ViewDisplayMode::List
+                                                {
                                                     Palette::seg_active()
                                                 } else {
                                                     rgba(0x00000000)
                                                 },
                                             )
                                             .when(
-                                                self.transcode.view_display_mode != ViewDisplayMode::List,
+                                                self.transcode.stats_view_active
+                                                    || self.transcode.view_display_mode
+                                                        != ViewDisplayMode::List,
                                                 |el| el.hover(|s| s.bg(Palette::hover_bg())),
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                this.transcode.stats_view_active = false;
                                                 this.transcode.view_display_mode = ViewDisplayMode::List;
+                                                this.transcode.metric_bar_menu_open = false;
+                                                this.transcode.columns_menu_open = false;
                                                 this.persist_ui_filters();
                                                 this.ensure_posters_warmed_for_active_tab(cx);
                                                 cx.notify();
@@ -1879,7 +1941,10 @@ impl MediaShackApp {
                                             .child(lucide_icon(
                                                 IconName::List,
                                                 13.0,
-                                                if self.transcode.view_display_mode == ViewDisplayMode::List {
+                                                if !self.transcode.stats_view_active
+                                                    && self.transcode.view_display_mode
+                                                        == ViewDisplayMode::List
+                                                {
                                                     Palette::text()
                                                 } else {
                                                     Palette::muted()
@@ -1897,9 +1962,11 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .rounded(px(CTRL_BAR_INNER_RADIUS))
                                             .cursor_pointer()
+                                            .tooltip(shell_tooltip("Gallery view"))
                                             .bg(
-                                                if self.transcode.view_display_mode
-                                                    == ViewDisplayMode::Gallery
+                                                if !self.transcode.stats_view_active
+                                                    && self.transcode.view_display_mode
+                                                        == ViewDisplayMode::Gallery
                                                 {
                                                     Palette::seg_active()
                                                 } else {
@@ -1907,11 +1974,16 @@ impl MediaShackApp {
                                                 },
                                             )
                                             .when(
-                                                self.transcode.view_display_mode != ViewDisplayMode::Gallery,
+                                                self.transcode.stats_view_active
+                                                    || self.transcode.view_display_mode
+                                                        != ViewDisplayMode::Gallery,
                                                 |el| el.hover(|s| s.bg(Palette::hover_bg())),
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| {
+                                                this.transcode.stats_view_active = false;
                                                 this.transcode.view_display_mode = ViewDisplayMode::Gallery;
+                                                this.transcode.metric_bar_menu_open = false;
+                                                this.transcode.columns_menu_open = false;
                                                 this.persist_ui_filters();
                                                 this.ensure_posters_warmed_for_active_tab(cx);
                                                 cx.notify();
@@ -1919,9 +1991,48 @@ impl MediaShackApp {
                                             .child(lucide_icon(
                                                 IconName::LayoutGrid,
                                                 13.0,
-                                                if self.transcode.view_display_mode
-                                                    == ViewDisplayMode::Gallery
+                                                if !self.transcode.stats_view_active
+                                                    && self.transcode.view_display_mode
+                                                        == ViewDisplayMode::Gallery
                                                 {
+                                                    Palette::text()
+                                                } else {
+                                                    Palette::muted()
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("enc-view-stats")
+                                            .debug_selector(|| "enc-view-stats".to_owned())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .h(px(CTRL_BAR_INNER_HEIGHT))
+                                            .px(px(7.0))
+                                            .rounded(px(CTRL_BAR_INNER_RADIUS))
+                                            .cursor_pointer()
+                                            .tooltip(shell_tooltip("Graph & Stats"))
+                                            .bg(if self.transcode.stats_view_active {
+                                                Palette::seg_active()
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .when(!self.transcode.stats_view_active, |el| {
+                                                el.hover(|s| s.bg(Palette::hover_bg()))
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.transcode.stats_view_active = true;
+                                                this.transcode.queue_view_active = false;
+                                                this.transcode.metric_bar_menu_open = false;
+                                                this.transcode.columns_menu_open = false;
+                                                this.persist_ui_filters();
+                                                cx.notify();
+                                            }))
+                                            .child(lucide_icon(
+                                                IconName::ChartColumn,
+                                                13.0,
+                                                if self.transcode.stats_view_active {
                                                     Palette::text()
                                                 } else {
                                                     Palette::muted()
@@ -1929,12 +2040,16 @@ impl MediaShackApp {
                                             )),
                                     ),
                             )
-                            .when(self.transcode.view_display_mode == ViewDisplayMode::List, |el| {
-                                el.child(self.render_columns_picker("enc", cx))
-                            })
-                            .when(self.transcode.view_display_mode == ViewDisplayMode::Gallery, |el| {
-                                el.child(self.render_metric_bar_dropdown("enc", cx))
-                            })
+                            .when(
+                                !self.transcode.stats_view_active
+                                    && self.transcode.view_display_mode == ViewDisplayMode::List,
+                                |el| el.child(self.render_columns_picker("enc", cx)),
+                            )
+                            .when(
+                                !self.transcode.stats_view_active
+                                    && self.transcode.view_display_mode == ViewDisplayMode::Gallery,
+                                |el| el.child(self.render_metric_bar_dropdown("enc", cx)),
+                            )
                             .when(sel_count > 0, |el| {
                                 el.child(metric_pill(format!("{sel_count} selected")))
                             })

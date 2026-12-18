@@ -269,50 +269,6 @@ impl MediaShackApp {
                                 },
                             )),
                     )
-                    .when(
-                        active_mode == TabType::Encode && self.filter.cached_active_count > 0,
-                        |el| {
-                            el.child(
-                                div()
-                                    .id("btn-view-encode-stats")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded(px(7.0))
-                                    .cursor_pointer()
-                                    .bg(if self.transcode.stats_view_active {
-                                        Palette::accent_soft()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .hover(|s| s.bg(Palette::surface_elevated()))
-                                    .tooltip(shell_tooltip(if self.transcode.stats_view_active {
-                                        "Back to Video List"
-                                    } else {
-                                        "Stats & Graphs"
-                                    }))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.transcode.stats_view_active = !this.transcode.stats_view_active;
-                                        if this.transcode.stats_view_active {
-                                            this.transcode.queue_view_active = false;
-                                        }
-                                        this.persist_ui_filters();
-                                        cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        IconName::ChartColumn,
-                                        14.5,
-                                        if self.transcode.stats_view_active {
-                                            Palette::accent_text()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    )),
-                            )
-                        },
-                    )
                     .when(is_running && active_mode != TabType::Encode, |el| {
                         let qid_pause = active_tab.as_ref().map(|t| t.id.clone());
                         let pause_scheduled = active_tab

@@ -2947,8 +2947,19 @@ impl MediaShackApp {
 
     pub(in crate::ui) fn render_gallery_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let filtered_count = self.filter.cached_filtered_indices.len();
-        let cols = 4usize;
+        let card_w = self.transcode.gallery_card_size.card_width();
+        let thumb_h = self.transcode.gallery_card_size.thumb_height();
+        let pad_x = 20.0_f32;
+        let gap = 10.0_f32;
+        let avail_w = if self.transcode.gallery_viewport_width > 100.0 {
+            (self.transcode.gallery_viewport_width - pad_x).max(card_w)
+        } else {
+            960.0
+        };
+        let cols = (((avail_w + gap) / (card_w + gap)).floor() as usize).max(1);
         let row_count = filtered_count.div_ceil(cols);
+        let cur_vp_w = self.transcode.gallery_viewport_width;
+        let entity_vp = cx.entity().downgrade();
         let active_mode = self
             .active_tab()
             .map(|t| t.tab_type)
@@ -2984,6 +2995,27 @@ impl MediaShackApp {
                         .min_h_0()
                         .w_full()
                         .child(
+                            canvas(
+                                move |bounds, window, cx| {
+                                    let w = f32::from(bounds.size.width);
+                                    if w > 100.0 && (w - cur_vp_w).abs() > 1.0 {
+                                        let entity = entity_vp.clone();
+                                        window.defer(cx, move |_, cx| {
+                                            let _ = entity.update(cx, |app, cx| {
+                                                if (app.transcode.gallery_viewport_width - w).abs() > 1.0 {
+                                                    app.transcode.gallery_viewport_width = w;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        });
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(
                     uniform_list(
                         "gallery-grid-rows",
                         row_count,
@@ -2998,7 +3030,8 @@ impl MediaShackApp {
                                 return Vec::new();
                             };
                             let decisions = &meta.job_decisions;
-                            let card_h = if active_mode == TabType::Explore { px(226.0) } else { px(198.0) };
+                            let footer_h = if active_mode == TabType::Explore { 68.0 } else { 44.0 };
+                            let card_h = px(thumb_h + footer_h + 10.0);
 
                             range
                                 .map(|grid_row| {
@@ -3010,17 +3043,15 @@ impl MediaShackApp {
                                         .w_full()
                                         .h(card_h)
                                         .px(px(10.0))
-                                        .py(px(6.0))
+                                        .py(px(5.0))
                                         .gap(px(10.0));
                                     for c in 0..cols {
                                         let filt_ix = start + c;
                                         let Some(&job_ix) = this.filter.cached_filtered_indices.get(filt_ix) else {
-                                            line = line.child(div().flex_1().min_w_0());
-                                            continue;
+                                            break;
                                         };
                                         let Some(job) = rows.get(job_ix) else {
-                                            line = line.child(div().flex_1().min_w_0());
-                                            continue;
+                                            break;
                                         };
                                         let id = job.id.clone();
                                         let fname = job.filename_ref().to_string();
@@ -3062,8 +3093,8 @@ impl MediaShackApp {
                                     })
                                                 .flex()
                                                 .flex_col()
-                                                .flex_1()
-                                                .min_w_0()
+                                                .w(px(card_w))
+                                                .flex_shrink_0()
                                                 .h_full()
                                                 .rounded(px(9.0))
                                                 .overflow_hidden()
@@ -3103,7 +3134,7 @@ impl MediaShackApp {
                                                     div()
                                                         .relative()
                                                         .w_full()
-                                                        .h(px(114.0))
+                                                        .h(px(thumb_h))
                                                         .bg(Palette::surface_elevated())
                                                         .overflow_hidden()
                                                         .flex()
@@ -3264,7 +3295,7 @@ impl MediaShackApp {
                                                         .flex_1()
                                                         .min_w_0()
                                                         .px(px(8.0))
-                                                        .py(px(6.0))
+                                                        .py(px(5.0))
                                                         .when_some(metric_bar, |el, (ratio, mut col)| {
                                                             if ratio > 0.0 {
                                                                 col.a = 0.18;
@@ -3286,7 +3317,7 @@ impl MediaShackApp {
                                                                 .relative()
                                                                 .flex()
                                                                 .flex_col()
-                                                                .gap(px(3.0))
+                                                                .gap(px(2.0))
                                                                 .min_w_0()
                                                                 .child(
                                                                     div()

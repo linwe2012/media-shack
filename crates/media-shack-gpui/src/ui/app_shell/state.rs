@@ -145,6 +145,68 @@ pub(in crate::ui) enum ViewDisplayMode {
     Gallery,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum GalleryCardSize {
+    Small,
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+impl GalleryCardSize {
+    pub(in crate::ui) const ALL: [Self; 4] = [
+        Self::Small,
+        Self::Medium,
+        Self::Large,
+        Self::ExtraLarge,
+    ];
+
+    pub(in crate::ui) fn short_label(self) -> &'static str {
+        match self {
+            Self::Small => "S",
+            Self::Medium => "M",
+            Self::Large => "L",
+            Self::ExtraLarge => "XL",
+        }
+    }
+
+    pub(in crate::ui) fn as_str(self) -> &'static str {
+        match self {
+            Self::Small => "sm",
+            Self::Medium => "md",
+            Self::Large => "lg",
+            Self::ExtraLarge => "xl",
+        }
+    }
+
+    pub(in crate::ui) fn from_str(s: &str) -> Self {
+        match s {
+            "sm" => Self::Small,
+            "lg" => Self::Large,
+            "xl" => Self::ExtraLarge,
+            _ => Self::Medium,
+        }
+    }
+
+    pub(in crate::ui) fn card_width(self) -> f32 {
+        match self {
+            Self::Small => 184.0,
+            Self::Medium => 236.0,
+            Self::Large => 300.0,
+            Self::ExtraLarge => 372.0,
+        }
+    }
+
+    pub(in crate::ui) fn thumb_height(self) -> f32 {
+        match self {
+            Self::Small => 104.0,
+            Self::Medium => 132.0,
+            Self::Large => 168.0,
+            Self::ExtraLarge => 209.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(in crate::ui) struct VideoListColWidths {
     pub(super) codec: f32,
@@ -267,6 +329,8 @@ pub(in crate::ui) struct TranscodeState {
     pub(in crate::ui) columns_menu_open: bool,
     pub(in crate::ui) metric_bar_kind: MetricBarKind,
     pub(in crate::ui) metric_bar_menu_open: bool,
+    pub(in crate::ui) gallery_card_size: GalleryCardSize,
+    pub(in crate::ui) gallery_viewport_width: f32,
     pub(in crate::ui) scroll_handle: UniformListScrollHandle,
     pub(in crate::ui) gallery_scroll_handle: UniformListScrollHandle,
     pub(in crate::ui) crf_slider: Entity<MediaSlider>,
