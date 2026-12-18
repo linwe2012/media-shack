@@ -634,9 +634,9 @@ impl MediaShackApp {
             .unwrap_or(&j.source_rel_path)
             .to_string();
         let status_label = match j.status {
-            JobStatus::Listed => "Listed",
-            JobStatus::Ready => "Ready",
-            JobStatus::Queued => "Queued",
+            JobStatus::Listed => "Ready",
+            JobStatus::Ready => "In Queue",
+            JobStatus::Queued => "In Queue",
             JobStatus::Probing => "Probing",
             JobStatus::Encoding => "Encoding",
             JobStatus::Verifying => "Verifying",

@@ -170,10 +170,10 @@ pub(in crate::ui) fn format_thousands(n: usize) -> String {
 
 pub(super) fn status_label(status: JobStatus) -> &'static str {
     match status {
-        JobStatus::Listed => "Listed",
-        JobStatus::Queued => "Queued",
+        JobStatus::Listed => "Ready",
+        JobStatus::Queued => "In Queue",
         JobStatus::Probing => "Probing",
-        JobStatus::Ready => "Ready",
+        JobStatus::Ready => "In Queue",
         JobStatus::NeedsAttention => "Attention",
         JobStatus::Encoding => "Encoding",
         JobStatus::Verifying => "Verifying",
@@ -189,6 +189,7 @@ pub(super) fn status_label(status: JobStatus) -> &'static str {
 pub(super) fn status_bg(status: JobStatus) -> Rgba {
     match status {
         JobStatus::Completed => Palette::ok_soft(),
+        JobStatus::Queued | JobStatus::Ready => Palette::neutral_pill_bg(),
         JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
             Palette::accent_soft()
         }
@@ -203,6 +204,7 @@ pub(super) fn status_bg(status: JobStatus) -> Rgba {
 pub(super) fn status_fg(status: JobStatus) -> Rgba {
     match status {
         JobStatus::Completed => Palette::ok(),
+        JobStatus::Queued | JobStatus::Ready => Palette::neutral_pill_fg(),
         JobStatus::Encoding | JobStatus::Verifying | JobStatus::Publishing => {
             Palette::accent_text()
         }

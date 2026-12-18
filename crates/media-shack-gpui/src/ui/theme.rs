@@ -499,6 +499,22 @@ impl Palette {
         }
     }
 
+    fn neutral_pill_rgb() -> u32 {
+        match Self::mode() {
+            MODE_LIGHT => 0x27272A,
+            MODE_HIGH_CONTRAST => 0xFFFFFF,
+            _ => 0xD4D4D2,
+        }
+    }
+
+    pub fn neutral_pill_bg() -> Rgba {
+        rgb(Self::neutral_pill_rgb())
+    }
+
+    pub fn neutral_pill_fg() -> Rgba {
+        Self::fg_on_rgb(Self::neutral_pill_rgb())
+    }
+
     pub(super) fn accent_rgb() -> u32 {
         if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) {
             Self::neutral_rgb()

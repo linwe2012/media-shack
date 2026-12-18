@@ -617,7 +617,7 @@
               </div></td>{/if}
               {#if visibleCols.status}<td data-column="status" data-q-status-cell>
                 {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><ProgressBar pct={progress.percent} height={5} style="margin-top:3px;" ariaLabel={progress.summary} /></div>
-                {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
+                {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-neutral={row.statusClass === 'neutral'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
               </td>{/if}
               <td class="col-actions" data-column="actions" style="text-align:left;">
                 {@render rowActions(row)}
@@ -697,7 +697,7 @@
           </div></td>{/if}
           {#if visibleCols.status}<td data-column="status" data-q-status-cell>
             {#if progress}<div class="tabular-nums"><div class="truncate" style="font-size:11px;font-weight:600;color:var(--accent-text);" title={progress.summary}>{progress.summary}</div><ProgressBar pct={progress.percent} height={5} style="margin-top:3px;" ariaLabel={progress.summary} /></div>
-            {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
+            {:else}<span class="badge" class:badge-active={row.statusClass === 'active'} class:badge-neutral={row.statusClass === 'neutral'} class:badge-ok={row.statusClass === 'ok'} class:badge-warn={row.statusClass === 'warn'} class:badge-err={row.statusClass === 'err'} title={row.status}>{row.status}</span>{/if}
           </td>{/if}
           <td class="col-actions" data-column="actions" style="text-align:left;">
             {@render rowActions(row)}

@@ -295,7 +295,8 @@ export function createStatsController(ctx: AppContext): StatsController {
       rowStatus = `Done ${fmtRatio(updatedJob.input_bytes, knownOut)} · ${fmtBytes(knownOut)}${timeStr ? ` · ${timeStr}` : ""}`;
       statusClass = "ok";
     }
-    else if (["verifying", "publishing", "ready", "queued"].includes(updatedJob.status)) statusClass = "active";
+    else if (["ready", "queued"].includes(updatedJob.status)) { rowStatus = "In Queue"; statusClass = "neutral"; }
+    else if (["verifying", "publishing"].includes(updatedJob.status)) statusClass = "active";
     else if (info.isPendingStats) rowStatus = "Computing stats…";
     else if (selectedStatus) { rowStatus = ctx.checkedJobIds.has(updatedJob.id) ? "Selected" : "Ready"; statusClass = ctx.checkedJobIds.has(updatedJob.id) ? "active" : ""; }
     else if (knownOut > 0) rowStatus = `${rowStatus} · ${fmtRatio(updatedJob.input_bytes, knownOut)} · ${fmtBytes(knownOut)}`;

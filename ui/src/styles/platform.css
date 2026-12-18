@@ -12,6 +12,8 @@
   --accent: #2563eb;
   --accent-hover: #1d4ed8;
   --accent-fg: #ffffff;
+  --neutral-pill-bg: #27272a;
+  --neutral-pill-fg: #ffffff;
   --ok: #15803d;
   --ok-bg: #dcfce7;
   --warn: #b45309;
@@ -30,6 +32,8 @@
   --accent: #3b82f6;
   --accent-hover: #60a5fa;
   --accent-fg: #0b1220;
+  --neutral-pill-bg: #d4d4d2;
+  --neutral-pill-fg: #0f1714;
   --ok: #4ade80;
   --ok-bg: #143624;
   --warn: #fbbf24;

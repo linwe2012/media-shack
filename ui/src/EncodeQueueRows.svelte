@@ -520,6 +520,7 @@
                 </label>
                 <span class="badge tc-card-status"
                   class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
+                  class:badge-neutral={!row.selectionBadge && row.statusClass === 'neutral'}
                   class:badge-ok={row.statusClass === 'ok'}
                   class:badge-warn={row.statusClass === 'warn'}
                   class:badge-err={row.statusClass === 'err'}
@@ -738,6 +739,7 @@
             <div class="tc-video-status" title={badgeLabel}>
               <span class="badge"
                 class:badge-active={row.selectionBadge ? state.checked : row.statusClass === 'active'}
+                class:badge-neutral={!row.selectionBadge && row.statusClass === 'neutral'}
                 class:badge-ok={row.statusClass === 'ok'}
                 class:badge-warn={row.statusClass === 'warn'}
                 class:badge-err={row.statusClass === 'err'}

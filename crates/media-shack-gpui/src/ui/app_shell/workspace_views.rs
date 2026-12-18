@@ -1277,21 +1277,34 @@ impl MediaShackApp {
                                                 )
                                             })
                                             .when(active_mode != TabType::Explore, |el| {
-                                                let (pill_bg, pill_fg, pill_text) = if job.is_replaced {
-                                                    (Palette::ok_soft(), Palette::ok(), "Replaced")
+                                                if !job.is_replaced && status == JobStatus::Listed {
+                                                    el.child(
+                                                        div()
+                                                            .px(px(8.0))
+                                                            .py(px(2.0))
+                                                            .text_color(Palette::text())
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_size(cell_fs)
+                                                            .child("Ready"),
+                                                    )
                                                 } else {
-                                                    (status_bg(status), status_fg(status), status_label(status))
-                                                };
-                                                el.child(
-                                                    div()
-                                                        .px(px(8.0))
-                                                        .py(px(2.0))
-                                                        .rounded_full()
-                                                        .bg(pill_bg)
-                                                        .text_color(pill_fg)
-                                                        .text_size(cell_fs)
-                                                        .child(pill_text),
-                                                )
+                                                    let (pill_bg, pill_fg, pill_text) = if job.is_replaced {
+                                                        (Palette::ok_soft(), Palette::ok(), "Replaced")
+                                                    } else {
+                                                        (status_bg(status), status_fg(status), status_label(status))
+                                                    };
+                                                    el.child(
+                                                        div()
+                                                            .px(px(8.0))
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(pill_bg)
+                                                            .text_color(pill_fg)
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_size(cell_fs)
+                                                            .child(pill_text),
+                                                    )
+                                                }
                                             }),
                                         )
                                     })

@@ -444,9 +444,9 @@ impl MediaShackApp {
                     )
                 } else {
                     (
-                        "Queued".into(),
-                        Palette::accent_soft(),
-                        Palette::accent_text(),
+                        "In Queue".into(),
+                        Palette::neutral_pill_bg(),
+                        Palette::neutral_pill_fg(),
                         None,
                     )
                 }
@@ -1122,6 +1122,7 @@ impl MediaShackApp {
                                         .rounded_full()
                                         .bg(st_bg)
                                         .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(st_fg)
                                         .when_some(st_tooltip, |d, tip| {
                                             d.tooltip(crate::ui::app_shell::shell_tooltip(tip))

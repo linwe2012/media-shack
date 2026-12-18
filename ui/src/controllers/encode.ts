@@ -2296,9 +2296,11 @@ export function createEncodeController(ctx: AppContext) {
         statusSummary = job.input_bytes ? `Done ${fmtSizeChange(job.input_bytes, knownOut)}` : "Done";
         statusDetail ||= fmtBytes(knownOut) + (timeStr ? ` · ${timeStr}` : "");
         statusClass = "ok";
-      } else if (["verifying", "publishing", "ready", "queued"].includes(job.status)) {
+      } else if (["ready", "queued"].includes(job.status)) {
+        status = "In Queue";
+        statusClass = "neutral";
+      } else if (["verifying", "publishing"].includes(job.status)) {
         statusClass = "active";
-        if (["ready", "queued"].includes(job.status)) status = "In Queue";
       } else if (info.isPendingStats) status = "Computing stats…";
       else if (isSelectedStatus) {
         status = isChecked ? "Selected" : "Ready";

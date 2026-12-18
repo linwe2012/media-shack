@@ -225,10 +225,10 @@ pub(super) fn media_summary(j: &JobRecord) -> String {
 
 pub(super) fn status_label_str(status: JobStatus) -> &'static str {
     match status {
-        JobStatus::Listed => "Listed",
-        JobStatus::Queued => "Queued",
+        JobStatus::Listed => "Ready",
+        JobStatus::Queued => "In Queue",
         JobStatus::Probing => "Probing",
-        JobStatus::Ready => "Ready",
+        JobStatus::Ready => "In Queue",
         JobStatus::Encoding => "Encoding",
         JobStatus::Verifying => "Verifying",
         JobStatus::Publishing => "Publishing",

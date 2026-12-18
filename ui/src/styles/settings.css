@@ -229,6 +229,8 @@
   --accent: #FFFFFF;
   --accent-hover: #E4E4E7;
   --accent-fg: #000000;
+  --neutral-pill-bg: #FFFFFF;
+  --neutral-pill-fg: #000000;
   --accent-solid: #FFFFFF;
   --accent-solid-text: #000000;
   --accent-soft: rgba(255, 255, 255, 0.18);
@@ -372,6 +374,9 @@
 
 :root[data-theme="high-contrast"] .badge-err {
   border-color: var(--err);
+}
+:root[data-theme="high-contrast"] .badge-neutral {
+  border-color: var(--neutral-pill-bg);
 }
 
 /* Keep High Contrast surfaces opaque even if a translucent macOS window material is enabled */
