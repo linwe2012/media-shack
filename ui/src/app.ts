@@ -3523,9 +3523,9 @@ export function startApp() {
     }
 
     if (header) {
-      const interactiveSel = "button, a, input, select, textarea, .tab-item, .chrome-tab, .utility-menu, .window-controls-slot";
+      const interactiveSel = 'button, a, input, select, textarea, [role="tab"], .tab-item, .chrome-tab, .utility-menu, .window-controls-slot';
       header.addEventListener("mousedown", (e) => {
-        if (e.button !== 0 || e.detail > 1) return;
+        if (e.buttons !== 1 || e.detail > 1) return;
         if (asElement(e.target)?.hasAttribute("data-tauri-drag-region")) return;
         if (asElement(e.target)?.closest?.(interactiveSel)) return;
         curWin.startDragging?.().catch(() => {});

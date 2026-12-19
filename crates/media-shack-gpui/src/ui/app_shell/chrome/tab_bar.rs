@@ -14,6 +14,20 @@ use super::super::navigation_render_tests::TitlebarProbe;
 
 const ADD_TAB_SIZE: f32 = 32.0;
 
+fn handle_macos_titlebar_mouse_down(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    cx.stop_propagation();
+    if event.click_count >= 2 {
+        window.titlebar_double_click();
+    } else if !window.is_fullscreen() {
+        #[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
+        if let Some(probe) = cx.try_global::<TitlebarProbe>() {
+            probe.moves.set(probe.moves.get() + 1);
+            return;
+        }
+        window.start_window_move();
+    }
+}
+
 // Keep the native resize edge outside the drag target. Only empty siblings,
 // never a parent of tabs, +, Settings or caption buttons, are drag regions.
 fn titlebar_drag_space(id: &'static str, macos: bool) -> Stateful<Div> {
@@ -28,19 +42,7 @@ fn titlebar_drag_space(id: &'static str, macos: bool) -> Stateful<Div> {
         // Windows handles HTCAPTION in the native hit test. AppKit does not
         // use GPUI's caption hitboxes; forward the original left-down event.
         .when(macos, |el| {
-            el.on_mouse_down(MouseButton::Left, |event, window, cx| {
-                cx.stop_propagation();
-                if event.click_count >= 2 {
-                    window.titlebar_double_click();
-                } else if !window.is_fullscreen() {
-                    #[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
-                    if let Some(probe) = cx.try_global::<TitlebarProbe>() {
-                        probe.moves.set(probe.moves.get() + 1);
-                        return;
-                    }
-                    window.start_window_move();
-                }
-            })
+            el.on_mouse_down(MouseButton::Left, handle_macos_titlebar_mouse_down)
         })
 }
 
@@ -81,8 +83,11 @@ impl MediaShackApp {
             .when(self.library_view_active && !self.settings.settings_open, |el| {
                 el.border_b_1().border_color(Palette::border())
             })
+            // Interactive children call cx.stop_propagation() on left-down, so
+            // empty tab-bar background and padding remain draggable on macOS.
             .when(macos, |el| {
-                el.child(titlebar_drag_space("titlebar-drag-leading", macos).w(px(28.0)))
+                el.on_mouse_down(MouseButton::Left, handle_macos_titlebar_mouse_down)
+                    .child(titlebar_drag_space("titlebar-drag-leading", macos).w(px(28.0)))
             })
             .child(
                 div()
@@ -139,7 +144,6 @@ impl MediaShackApp {
                             .on_scroll(cx.listener(|_this, _, _, cx| {
                                 cx.notify();
                             }))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .children((0..queues.len()).map(|idx| {
                                 let tab = &queues[idx];
                                 let is_active = tab.id == active_qid && !self.settings.settings_open;

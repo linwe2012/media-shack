@@ -47,7 +47,7 @@
   </svg>
 {/snippet}
 
-<div class="tabs-scroll-shell">
+<div class="tabs-scroll-shell" data-tauri-drag-region>
   {#if canScrollLeft}
     <button
       type="button"
@@ -69,6 +69,7 @@
     role="tablist"
     aria-label="Resource Tabs"
     id="tabs-strip"
+    data-tauri-drag-region
     onscroll={updateScrollChevrons}
   >
     {#each chromeState.tabs as tab (tab.id)}
