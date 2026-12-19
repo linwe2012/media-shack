@@ -3,6 +3,14 @@ import type { JobProgressEvent, JobRecord, QueueTab, TabJobsPage } from "../app-
 import { chromeState, showToast } from "../chrome/chrome.svelte";
 import { encodeState, type ColFilterPopoverView } from "../encode/encode-state.svelte";
 import type { EncodeQueueRow, EncodeQueueSurfaceState } from "../encode-queue-types";
+import {
+  classifyCodecTone,
+  estimateCodecSavingsRange,
+  type ExploreCodecBucket,
+  type ExploreSavingsRange,
+  type ExploreSmartChip,
+  type ExploreSmartFilter,
+} from "../explore/explore-types";
 import { encodingProgressPct, formatBytes as fmtBytes, formatDuration as fmtDuration } from "../format-media";
 import type {
   AppContext,
@@ -123,17 +131,58 @@ export function createEncodeController(ctx: AppContext) {
     return { percent: pct, label: `${pct}% of largest` };
   }
 
+  const exploreCodecByQueue = new Map<string, string>();
+  const exploreSmartByQueue = new Map<string, ExploreSmartFilter>();
+
+  const ONE_GIB = 1024 * 1024 * 1024;
+  const HIGH_BITRATE_MBPS = 15;
+
+  function isExploreJobUnprobed(job: JobRecord, info: ReturnType<typeof jobVideoInfo>): boolean {
+    return info.isPendingStats || !job.probe || !info.codec || info.codec === "VIDEO" || info.codec === "STATS…";
+  }
+
+  function exploreCodecBucketKey(job: JobRecord, info: ReturnType<typeof jobVideoInfo>): { id: string; label: string; unprobed: boolean } {
+    if (isExploreJobUnprobed(job, info)) return { id: "unprobed", label: "Unprobed", unprobed: true };
+    const canonical = canonicalCodecLabel(job) || info.codec || "Other";
+    return { id: canonical.toLowerCase(), label: canonical, unprobed: false };
+  }
+
+  function matchesExploreSmartFilter(
+    filter: ExploreSmartFilter,
+    job: JobRecord,
+    info: ReturnType<typeof jobVideoInfo>,
+    unprobed: boolean,
+  ): boolean {
+    if (filter === "none") return true;
+    if (filter === "unprobed") return unprobed;
+    if (filter === "legacy") return !unprobed && !isModernCodec(info.codec);
+    if (filter === "uhd") return !unprobed && (info.width >= 3840 || info.height >= 2160);
+    if (filter === "high_bitrate") return !unprobed && info.mbps >= HIGH_BITRATE_MBPS;
+    if (filter === "large") return (job.input_bytes || 0) >= ONE_GIB;
+    return true;
+  }
+
   let exploreDataCache: {
     queueId: string;
     jobsRef: JobRecord[];
     jobsLen: number;
     filterMode: string;
+    codecBucketId: string | null;
+    smartFilter: ExploreSmartFilter;
     sortMode: string;
     decisionsRef: unknown;
     protectedRef: unknown;
     counts: { all: number; unreviewed: number; compress: number; protected: number; repair: number };
     compress: JobRecord[];
     repair: JobRecord[];
+    compressEstLowBytes: number;
+    compressEstHighBytes: number;
+    compressUnprobedCount: number;
+    totalLibraryBytes: number;
+    filteredBytes: number;
+    codecBuckets: ExploreCodecBucket[];
+    smartChips: ExploreSmartChip[];
+    filteredSavings: ExploreSavingsRange;
     sorted: { job: JobRecord; info: ReturnType<typeof jobVideoInfo> }[];
     maxBytes: number;
     maxBr: number;
@@ -148,10 +197,20 @@ export function createEncodeController(ctx: AppContext) {
     const exploreFilterMode = ctx.getExploreFilterMode();
     const exploreViewMode = ctx.getExploreViewMode();
     const sortMode = ctx.getSortMode();
+    let activeCodecBucketId = exploreCodecByQueue.get(q.id) ?? null;
+    const activeSmartFilter = exploreSmartByQueue.get(q.id) ?? "none";
 
     let counts: { all: number; unreviewed: number; compress: number; protected: number; repair: number };
     let compress: JobRecord[];
     let repair: JobRecord[];
+    let compressEstLowBytes: number;
+    let compressEstHighBytes: number;
+    let compressUnprobedCount: number;
+    let totalLibraryBytes: number;
+    let filteredBytes: number;
+    let codecBuckets: ExploreCodecBucket[];
+    let smartChips: ExploreSmartChip[];
+    let filteredSavings: ExploreSavingsRange;
     let sorted: { job: JobRecord; info: ReturnType<typeof jobVideoInfo> }[];
     let maxBytes: number;
     let maxBr: number;
@@ -163,32 +222,217 @@ export function createEncodeController(ctx: AppContext) {
       && exploreDataCache.jobsRef === jobs
       && exploreDataCache.jobsLen === jobs.length
       && exploreDataCache.filterMode === exploreFilterMode
+      && exploreDataCache.codecBucketId === activeCodecBucketId
+      && exploreDataCache.smartFilter === activeSmartFilter
       && exploreDataCache.sortMode === sortMode
       && exploreDataCache.decisionsRef === snapshot?.job_decisions
       && exploreDataCache.protectedRef === snapshot?.protected_sources
     ) {
-      ({ counts, compress, repair, sorted, maxBytes, maxBr, maxDur } = exploreDataCache);
+      ({
+        counts,
+        compress,
+        repair,
+        compressEstLowBytes,
+        compressEstHighBytes,
+        compressUnprobedCount,
+        totalLibraryBytes,
+        filteredBytes,
+        codecBuckets,
+        smartChips,
+        filteredSavings,
+        sorted,
+        maxBytes,
+        maxBr,
+        maxDur,
+      } = exploreDataCache);
     } else {
       counts = { all: jobs.length, unreviewed: 0, compress: 0, protected: 0, repair: 0 };
       compress = [];
       repair = [];
-      sorted = [];
+      compressEstLowBytes = 0;
+      compressEstHighBytes = 0;
+      compressUnprobedCount = 0;
+      totalLibraryBytes = 0;
       maxBytes = 1;
       maxBr = 1;
       maxDur = 1;
 
+      const enriched: {
+        job: JobRecord;
+        info: ReturnType<typeof jobVideoInfo>;
+        category: "unreviewed" | "compress" | "protected" | "repair";
+        unprobed: boolean;
+        bucket: { id: string; label: string; unprobed: boolean };
+      }[] = [];
+
+      const rawBuckets = new Map<string, { id: string; label: string; count: number; bytes: number; unprobed: boolean; rawCodec: string }>();
+      let legacyCount = 0;
+      let legacyBytes = 0;
+      let uhdCount = 0;
+      let uhdBytes = 0;
+      let highBrCount = 0;
+      let highBrBytes = 0;
+      let largeCount = 0;
+      let largeBytes = 0;
+      let unprobedCount = 0;
+      let unprobedBytes = 0;
+
       for (const job of jobs) {
+        const bytes = job.input_bytes || 0;
+        totalLibraryBytes += bytes;
         const decision = ctx.jobDecision(job);
         const category = decision === "compress_balanced" || decision === "compress_compact" ? "compress" : decision;
         counts[category]++;
-        maxBytes = Math.max(maxBytes, job.input_bytes || 0);
+        maxBytes = Math.max(maxBytes, bytes);
         const vi = jobVideoInfo(job);
         maxBr = Math.max(maxBr, vi.br || 0);
         maxDur = Math.max(maxDur, vi.dur || 0);
-        if (exploreFilterMode === "all" || category === exploreFilterMode) sorted.push({ job, info: vi });
-        if (category === "compress") compress.push(job);
-        else if (category === "repair") repair.push(job);
+        const unprobed = isExploreJobUnprobed(job, vi);
+        const bucket = exploreCodecBucketKey(job, vi);
+
+        const prevBucket = rawBuckets.get(bucket.id);
+        if (prevBucket) {
+          prevBucket.count++;
+          prevBucket.bytes += bytes;
+        } else {
+          rawBuckets.set(bucket.id, { id: bucket.id, label: bucket.label, count: 1, bytes, unprobed, rawCodec: vi.codec });
+        }
+
+        if (unprobed) {
+          unprobedCount++;
+          unprobedBytes += bytes;
+        } else {
+          if (!isModernCodec(vi.codec)) {
+            legacyCount++;
+            legacyBytes += bytes;
+          }
+          if (vi.width >= 3840 || vi.height >= 2160) {
+            uhdCount++;
+            uhdBytes += bytes;
+          }
+          if (vi.mbps >= HIGH_BITRATE_MBPS) {
+            highBrCount++;
+            highBrBytes += bytes;
+          }
+        }
+        if (bytes >= ONE_GIB) {
+          largeCount++;
+          largeBytes += bytes;
+        }
+
+        if (category === "compress") {
+          compress.push(job);
+          const est = estimateCodecSavingsRange(
+            vi.codec,
+            bytes,
+            decision === "compress_compact" ? "compact" : "balanced",
+            unprobed,
+          );
+          if (est) {
+            compressEstLowBytes += est[0];
+            compressEstHighBytes += est[1];
+          } else if (bytes > 0) {
+            compressUnprobedCount++;
+          }
+        } else if (category === "repair") {
+          repair.push(job);
+        }
+
+        enriched.push({ job, info: vi, category, unprobed, bucket });
       }
+
+      const probedRaw = [...rawBuckets.values()]
+        .filter((b) => !b.unprobed)
+        .sort((a, b) => b.bytes - a.bytes || b.count - a.count);
+      const pendingRaw = rawBuckets.get("unprobed");
+      const maxDirectProbed = pendingRaw ? 4 : 5;
+      codecBuckets = [];
+      const shareOf = (b: number) => (totalLibraryBytes > 0 ? Math.round((b / totalLibraryBytes) * 100) : 0);
+      if (probedRaw.length > maxDirectProbed) {
+        const top = probedRaw.slice(0, maxDirectProbed - 1);
+        const rest = probedRaw.slice(maxDirectProbed - 1);
+        for (const item of top) {
+          codecBuckets.push({
+            id: item.id,
+            label: item.label,
+            count: item.count,
+            bytes: item.bytes,
+            sharePct: shareOf(item.bytes),
+            tone: classifyCodecTone(item.rawCodec, false),
+            codecKeys: [item.id],
+          });
+        }
+        const restBytes = rest.reduce((s, r) => s + r.bytes, 0);
+        const restCount = rest.reduce((s, r) => s + r.count, 0);
+        codecBuckets.push({
+          id: "__other__",
+          label: "Other",
+          count: restCount,
+          bytes: restBytes,
+          sharePct: shareOf(restBytes),
+          tone: "other",
+          codecKeys: rest.map((r) => r.id),
+        });
+      } else {
+        for (const item of probedRaw) {
+          codecBuckets.push({
+            id: item.id,
+            label: item.label,
+            count: item.count,
+            bytes: item.bytes,
+            sharePct: shareOf(item.bytes),
+            tone: classifyCodecTone(item.rawCodec, false),
+            codecKeys: [item.id],
+          });
+        }
+      }
+      if (pendingRaw) {
+        codecBuckets.push({
+          id: "unprobed",
+          label: "Unprobed",
+          count: pendingRaw.count,
+          bytes: pendingRaw.bytes,
+          sharePct: shareOf(pendingRaw.bytes),
+          tone: "pending",
+          codecKeys: ["unprobed"],
+        });
+      }
+
+      const activeBucket = activeCodecBucketId ? codecBuckets.find((b) => b.id === activeCodecBucketId) ?? null : null;
+      if (activeCodecBucketId && !activeBucket) {
+        activeCodecBucketId = null;
+        exploreCodecByQueue.delete(q.id);
+      }
+      const allowedCodecKeys = activeBucket ? new Set(activeBucket.codecKeys) : null;
+
+      smartChips = [];
+      if (legacyCount > 0) smartChips.push({ id: "legacy", label: "Legacy codecs", count: legacyCount, bytes: legacyBytes, title: "Filter to non-HEVC/AV1 probed videos (best compression candidates)" });
+      if (uhdCount > 0) smartChips.push({ id: "uhd", label: "4K+", count: uhdCount, bytes: uhdBytes, title: "Filter to videos 3840px wide or 2160p tall and above" });
+      if (highBrCount > 0) smartChips.push({ id: "high_bitrate", label: `≥ ${HIGH_BITRATE_MBPS} Mbps`, count: highBrCount, bytes: highBrBytes, title: `Filter to high-bitrate videos (${HIGH_BITRATE_MBPS} Mbps or higher)` });
+      if (largeCount > 0) smartChips.push({ id: "large", label: "≥ 1 GB", count: largeCount, bytes: largeBytes, title: "Filter to files 1 GiB or larger" });
+      if (unprobedCount > 0) smartChips.push({ id: "unprobed", label: "Unprobed", count: unprobedCount, bytes: unprobedBytes, title: "Filter to files still missing ffprobe metadata" });
+
+      sorted = [];
+      filteredBytes = 0;
+      filteredSavings = { lowBytes: 0, highBytes: 0, probedBytes: 0, probedCount: 0, unprobedCount: 0 };
+      for (const item of enriched) {
+        if (exploreFilterMode !== "all" && item.category !== exploreFilterMode) continue;
+        if (allowedCodecKeys && !allowedCodecKeys.has(item.bucket.id)) continue;
+        if (!matchesExploreSmartFilter(activeSmartFilter, item.job, item.info, item.unprobed)) continue;
+        sorted.push({ job: item.job, info: item.info });
+        const bytes = item.job.input_bytes || 0;
+        filteredBytes += bytes;
+        const est = estimateCodecSavingsRange(item.info.codec, bytes, "balanced", item.unprobed);
+        if (est) {
+          filteredSavings.lowBytes += est[0];
+          filteredSavings.highBytes += est[1];
+          filteredSavings.probedBytes += bytes;
+          filteredSavings.probedCount++;
+        } else if (bytes > 0) {
+          filteredSavings.unprobedCount++;
+        }
+      }
+
       sorted.sort(sortMode === "bitrate"
         ? (a, b) => b.info.br - a.info.br
         : (a, b) => b.job.input_bytes - a.job.input_bytes);
@@ -197,12 +441,22 @@ export function createEncodeController(ctx: AppContext) {
         jobsRef: jobs,
         jobsLen: jobs.length,
         filterMode: exploreFilterMode,
+        codecBucketId: activeCodecBucketId,
+        smartFilter: activeSmartFilter,
         sortMode,
         decisionsRef: snapshot?.job_decisions,
         protectedRef: snapshot?.protected_sources,
         counts,
         compress,
         repair,
+        compressEstLowBytes,
+        compressEstHighBytes,
+        compressUnprobedCount,
+        totalLibraryBytes,
+        filteredBytes,
+        codecBuckets,
+        smartChips,
+        filteredSavings,
         sorted,
         maxBytes,
         maxBr,
@@ -248,6 +502,37 @@ export function createEncodeController(ctx: AppContext) {
       counts,
       totalCount: sorted.length,
       selectedId: ctx.getSelectedJobId(),
+      totalLibraryBytes,
+      filteredBytes,
+      codecBuckets,
+      activeCodecBucketId,
+      smartChips,
+      activeSmartFilter,
+      filteredSavings,
+      changeCodecBucket: (bucketId) => {
+        if (ctx.activeQueue()?.id !== q.id) return;
+        const cur = exploreCodecByQueue.get(q.id) ?? null;
+        if (!bucketId || cur === bucketId) exploreCodecByQueue.delete(q.id);
+        else exploreCodecByQueue.set(q.id, bucketId);
+        renderExploreView(q, jobs);
+      },
+      changeSmartFilter: (filter) => {
+        if (ctx.activeQueue()?.id !== q.id) return;
+        const cur = exploreSmartByQueue.get(q.id) ?? "none";
+        if (filter === "none" || cur === filter) exploreSmartByQueue.delete(q.id);
+        else exploreSmartByQueue.set(q.id, filter);
+        renderExploreView(q, jobs);
+      },
+      clearSmartFilters: () => {
+        if (ctx.activeQueue()?.id !== q.id) return;
+        exploreCodecByQueue.delete(q.id);
+        exploreSmartByQueue.delete(q.id);
+        if (ctx.getExploreFilterMode() !== "all") {
+          ctx.setExploreFilterMode("all");
+          persistActiveTabFiltersIfChanged(q);
+        }
+        renderExploreView(q, jobs);
+      },
       buildSlice,
       select: (id) => {
         if (ctx.activeQueue()?.id !== q.id) return;
@@ -309,6 +594,9 @@ export function createEncodeController(ctx: AppContext) {
       compress: compress.length,
       repair: repair.length,
       compressBytes: compress.reduce((sum, job) => sum + job.input_bytes, 0),
+      compressEstLowBytes,
+      compressEstHighBytes,
+      compressUnprobedCount,
       forwardCompress: () => ctx.openForwardModal(compress.map((job) => job.id), "encode", "clips tagged for compression", false),
       forwardRepair: () => ctx.openForwardModal(repair.map((job) => job.id), "repair", "damaged clips for repair", false),
     } : null;
@@ -740,6 +1028,8 @@ export function createEncodeController(ctx: AppContext) {
     if (appliedFilterTabId === id) appliedFilterTabId = null;
     lastSavedFilterSigByTab.delete(id);
     pendingDrafts.delete(id);
+    exploreCodecByQueue.delete(id);
+    exploreSmartByQueue.delete(id);
     clearTimeout(encodeSearchTimers.get(id));
     encodeSearchTimers.delete(id);
     encodeSearchRequestSeq.delete(id);

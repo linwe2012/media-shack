@@ -3,6 +3,7 @@
   import { emitAppEvent } from './chrome/events';
   import { formatBytesBinary as bytes } from './format-media';
   import type { DuplicateGroup, LibraryItem } from './library-view.svelte';
+  import { buildComparisonMatrix } from './organize/duplicate-quality';
   import { createLatestFrameRequest } from './preview/latest-frame';
 
   let { group }: { group: DuplicateGroup } = $props();
@@ -22,6 +23,7 @@
   const end = $derived(knownTimes.length
     ? Math.max(0, Math.floor((Math.min(...knownTimes) - 0.001) * 10) / 10) : undefined);
   const offline = $derived(pair.some(entry => !entry.is_online));
+  const matrix = $derived(pair.length === 2 ? buildComparisonMatrix(pair[0], pair[1]) : null);
   const reads = createLatestFrameRequest<Blob[]>();
   let revision = 0;
   let frames = $state<string[]>([]);
@@ -69,6 +71,11 @@
       right = key;
     }
     timestamp = Math.min(timestamp || 0, end ?? Infinity);
+  }
+
+  function swapSides() {
+    if (pair.length !== 2) return;
+    pick(0, right);
   }
 
   async function compare() {
@@ -129,19 +136,30 @@
             {/each}
           </select>
         {/if}
-        <div class="compare-label" title={item.path}>{item.filename} · {bytes(item.size_bytes)}
-          {item.media_type === 'video' ? ` · ${item.audio_codec || 'No audio'}` : ''}</div>
-        {#if frames[side]}
-          <img src={frames[side]} alt={`Comparison frame for ${item.filename}`} />
-        {:else if preview && !pending && !error}
-          <span class="muted">Thumbnail</span>
-          <img src={preview} alt={`Thumbnail for ${item.filename}`} />
-        {/if}
+        <div class="compare-label" title={item.path}>
+          <span class="compare-side-tag" aria-hidden="true">{side === 0 ? 'A' : 'B'}</span>
+          <span class="compare-label-text">
+            <strong>{item.filename}</strong>
+            <span class="muted tabular-nums">
+              · {bytes(item.size_bytes)}{item.media_type === 'video' ? ` · ${item.audio_codec || 'No audio'}` : ''}
+            </span>
+          </span>
+        </div>
+        <div class="compare-frame-box">
+          {#if frames[side]}
+            <img src={frames[side]} alt={`Comparison frame for ${item.filename}`} />
+          {:else if preview && !pending && !error}
+            <img src={preview} alt={`Thumbnail for ${item.filename}`} />
+            <span class="compare-frame-tag">Thumbnail</span>
+          {:else}
+            <div class="compare-frame-empty muted">{pending ? 'Loading frame…' : 'No preview'}</div>
+          {/if}
+        </div>
       </div>
     {/each}
-    <div class="inline-row">
+    <div class="inline-row compare-controls">
       {#if videos.length && end !== 0}
-        <label for="dup-sync-ts">Time {timestamp?.toFixed(1) ?? '0.0'}s</label>
+        <label class="tabular-nums" for="dup-sync-ts">Time {timestamp?.toFixed(1) ?? '0.0'}s</label>
         {#if end !== undefined}
           <input id="dup-sync-ts" type="range" min="0" max={end} step="0.1" bind:value={timestamp} oninput={clear} />
         {:else}
@@ -152,19 +170,257 @@
         disabled={pending || offline || !Number.isFinite(timestamp) || timestamp < 0} onclick={compare}>
         {error ? 'Retry comparison' : videos.length ? 'Compare Frames' : 'Compare Images'}
       </button>
-      {#if pending}<span role="status">Loading frames…</span>{/if}
+      <button type="button" class="btn btn-ghost btn-sm" title="Swap left and right copies" onclick={swapSides}>Swap A ↔ B</button>
+      {#if pending}<span class="muted" role="status">Loading frames…</span>{/if}
       {#if offline || error}
-        <span role="alert">{error || 'Reconnect the offline copy or select another.'}</span>
+        <span class="compare-err" role="alert">{error || 'Reconnect the offline copy or select another.'}</span>
         <button type="button" class="btn btn-ghost btn-sm" onclick={() => emitAppEvent('ms-duplicate-retry')}>Refresh copies</button>
       {/if}
     </div>
+
+    {#if matrix && matrix.rows.length > 0}
+      <section class="delta-matrix-wrap" aria-label="Side-by-side comparison matrix">
+        <div class="delta-matrix-head">
+          <span class="delta-kicker">Attribute delta</span>
+          <span class="delta-headline tabular-nums" class:is-same={matrix.diffCount === 0}>{matrix.headline}</span>
+        </div>
+        <div class="delta-scroll">
+          <table class="delta-table">
+            <thead>
+              <tr>
+                <th class="col-attr">Attribute</th>
+                <th class="col-val" title={pair[0].path}><span class="compare-side-tag">A</span> {pair[0].filename}</th>
+                <th class="col-delta">Delta</th>
+                <th class="col-val" title={pair[1].path}><span class="compare-side-tag">B</span> {pair[1].filename}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each matrix.rows as row (row.key)}
+                <tr class:is-diff={row.deltaText !== 'Same'}>
+                  <td class="col-attr muted">{row.label}</td>
+                  <td class="col-val tabular-nums" class:is-win={row.winner === 'left'}>
+                    <span>{row.leftText}</span>
+                    {#if row.leftSub}<span class="delta-sub muted">{row.leftSub}</span>{/if}
+                    {#if row.winner === 'left'}
+                      <span class="delta-check" aria-label="Better value">✓</span>
+                    {/if}
+                  </td>
+                  <td class="col-delta tabular-nums">
+                    <span
+                      class="delta-pill"
+                      class:tone-ok={row.deltaTone === 'ok'}
+                      class:tone-warn={row.deltaTone === 'warn'}
+                      class:tone-err={row.deltaTone === 'err'}
+                      class:tone-accent={row.deltaTone === 'accent'}
+                      class:is-same={row.deltaText === 'Same'}
+                      title={row.deltaTitle}
+                    >{row.deltaText}</span>
+                  </td>
+                  <td class="col-val tabular-nums" class:is-win={row.winner === 'right'}>
+                    <span>{row.rightText}</span>
+                    {#if row.rightSub}<span class="delta-sub muted">{row.rightSub}</span>{/if}
+                    {#if row.winner === 'right'}
+                      <span class="delta-check" aria-label="Better value">✓</span>
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    {/if}
   </div>
 {/if}
 
 <style>
-  .compare-grid { margin-block: 10px; }
-  .inline-row { grid-column: 1 / -1; }
+  .compare-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    margin-block: 2px;
+  }
+  .compare-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
   .compare-pane select { width: 100%; min-width: 0; }
-  .compare-label { overflow-wrap: anywhere; }
+  .compare-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .compare-label-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .compare-side-tag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 17px;
+    height: 17px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    color: var(--text);
+    flex-shrink: 0;
+  }
+  .compare-frame-box {
+    position: relative;
+    border-radius: 8px;
+    overflow: hidden;
+    background: color-mix(in srgb, var(--text) 5%, transparent);
+    aspect-ratio: 16 / 9;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .compare-frame-box img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+  .compare-frame-tag {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    color: var(--text-muted);
+  }
+  .compare-frame-empty {
+    font-size: 12px;
+  }
+  .compare-controls {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .compare-err {
+    color: var(--err);
+    font-size: 12px;
+  }
   #dup-sync-ts { flex: 1; min-width: 72px; max-width: 100%; }
+
+  .delta-matrix-wrap {
+    grid-column: 1 / -1;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--text) 3.5%, transparent);
+    padding: 8px 10px;
+    min-width: 0;
+  }
+  .delta-matrix-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .delta-kicker {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+  .delta-headline {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text);
+  }
+  .delta-headline.is-same { color: var(--text-muted); }
+  .delta-scroll { overflow-x: auto; }
+  .delta-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .delta-table th {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    padding: 4px 6px 6px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    text-align: left;
+    white-space: nowrap;
+    max-width: 220px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .delta-table td {
+    padding: 5px 6px;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
+    white-space: nowrap;
+  }
+  .delta-table tbody tr:last-child td { border-bottom: none; }
+  .delta-table tbody tr.is-diff {
+    background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  }
+  .col-attr { width: 96px; font-weight: 500; }
+  .col-val { min-width: 100px; }
+  .col-val.is-win {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .col-delta { text-align: center; width: 1%; white-space: nowrap; }
+  .delta-table th.col-delta { text-align: center; }
+  .delta-sub {
+    font-size: 10.5px;
+    font-weight: 400;
+    margin-left: 4px;
+  }
+  .delta-check {
+    display: inline-block;
+    margin-left: 4px;
+    font-size: 11px;
+    color: var(--ok);
+    font-weight: 600;
+  }
+  .delta-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    color: var(--text);
+  }
+  .delta-pill.is-same {
+    background: transparent;
+    color: var(--text-muted);
+    font-weight: 400;
+  }
+  .delta-pill.tone-ok {
+    background: var(--ok-bg);
+    color: var(--ok);
+  }
+  .delta-pill.tone-warn {
+    background: var(--warn-bg);
+    color: var(--warn);
+  }
+  .delta-pill.tone-err {
+    background: var(--err-bg);
+    color: var(--err);
+  }
+  .delta-pill.tone-accent {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent-text, var(--accent));
+  }
+  .tabular-nums { font-variant-numeric: tabular-nums; }
 </style>

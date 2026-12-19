@@ -33,64 +33,103 @@
   let openMenuRowId = $state<string | null>(null);
   let openMenuTriggerEl: HTMLElement | null = null;
   let ctxMenu = $state<{ point: ContextMenuPoint; rowId: string; batchIds: string[] } | null>(null);
-  const QUEUE_ROW_DRAG_MIME = 'application/x-media-shack-queue-job';
   let draggingRowId = $state<string | null>(null);
   let dragTarget = $state<{ id: string; before: boolean } | null>(null);
+  let dragGhost = $state<{ label: string; x: number; y: number } | null>(null);
+  let pointerDrag: {
+    pointerId: number;
+    rowId: string;
+    label: string;
+    startX: number;
+    startY: number;
+    active: boolean;
+  } | null = null;
+  let suppressNextRankClick = false;
 
   function isRowReorderable(row: QueuePageRow): boolean {
     return row.canMoveUp || row.canMoveDown;
   }
 
   function clearRowDrag(): void {
+    pointerDrag = null;
     draggingRowId = null;
     dragTarget = null;
+    dragGhost = null;
   }
 
-  function onRankDragStart(event: DragEvent, row: QueuePageRow): void {
-    if (!isRowReorderable(row)) {
-      event.preventDefault();
-      return;
-    }
-    event.stopPropagation();
-    draggingRowId = row.id;
-    dragTarget = null;
-    if (event.dataTransfer) {
-      event.dataTransfer.effectAllowed = 'move';
-      event.dataTransfer.setData(QUEUE_ROW_DRAG_MIME, row.id);
-      event.dataTransfer.setData('text/plain', row.id);
-    }
+  function findDropTarget(clientX: number, clientY: number, sourceId: string): { id: string; before: boolean } | null {
+    const hit = document.elementFromPoint(clientX, clientY);
+    const tr = hit instanceof Element ? hit.closest<HTMLTableRowElement>('tr[data-job-id]') : null;
+    if (!tr || (table && !table.contains(tr))) return null;
+    const targetId = tr.dataset.jobId || '';
+    if (!targetId || targetId === sourceId) return null;
+    const targetRow = rows.find((r) => r.id === targetId && r.visible);
+    if (!targetRow || !isRowReorderable(targetRow)) return null;
+    const rect = tr.getBoundingClientRect();
+    return { id: targetId, before: clientY < rect.top + rect.height / 2 };
   }
 
-  function onRowDragOver(event: DragEvent, row: QueuePageRow): void {
-    if (!draggingRowId || draggingRowId === row.id || !isRowReorderable(row)) return;
+  function onRankPointerDown(event: PointerEvent, row: QueuePageRow): void {
+    if (event.button !== 0 || !isRowReorderable(row)) return;
+    suppressNextRankClick = false;
+    pointerDrag = {
+      pointerId: event.pointerId,
+      rowId: row.id,
+      label: `#${row.rank} ${row.name}`,
+      startX: event.clientX,
+      startY: event.clientY,
+      active: false,
+    };
+  }
+
+  function onWindowPointerMove(event: PointerEvent): void {
+    if (!pointerDrag || event.pointerId !== pointerDrag.pointerId) return;
+    const dx = event.clientX - pointerDrag.startX;
+    const dy = event.clientY - pointerDrag.startY;
+    if (!pointerDrag.active) {
+      if (Math.hypot(dx, dy) < 5) return;
+      pointerDrag.active = true;
+      suppressNextRankClick = true;
+      draggingRowId = pointerDrag.rowId;
+    }
     event.preventDefault();
-    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
-    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    const before = event.clientY < rect.top + rect.height / 2;
-    if (!dragTarget || dragTarget.id !== row.id || dragTarget.before !== before) {
-      dragTarget = { id: row.id, before };
+    dragGhost = { label: pointerDrag.label, x: event.clientX + 14, y: event.clientY + 10 };
+    const nextTarget = findDropTarget(event.clientX, event.clientY, pointerDrag.rowId);
+    if (
+      dragTarget?.id !== nextTarget?.id ||
+      dragTarget?.before !== nextTarget?.before
+    ) {
+      dragTarget = nextTarget;
     }
   }
 
-  function onRowDragLeave(event: DragEvent, row: QueuePageRow): void {
-    const related = event.relatedTarget as Node | null;
-    if (related && (event.currentTarget as HTMLElement).contains(related)) return;
-    if (dragTarget?.id === row.id) dragTarget = null;
-  }
-
-  function onRowDrop(event: DragEvent, row: QueuePageRow): void {
-    const sourceId = draggingRowId || event.dataTransfer?.getData(QUEUE_ROW_DRAG_MIME) || '';
-    const before = dragTarget?.id === row.id
-      ? dragTarget.before
-      : (() => {
-          const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
-          return event.clientY < rect.top + rect.height / 2;
-        })();
+  function onWindowPointerUp(event: PointerEvent): void {
+    if (!pointerDrag || event.pointerId !== pointerDrag.pointerId) return;
+    const state = pointerDrag;
+    const target = state.active
+      ? (dragTarget ?? findDropTarget(event.clientX, event.clientY, state.rowId))
+      : null;
     clearRowDrag();
-    if (!sourceId || sourceId === row.id || !isRowReorderable(row)) return;
+    if (state.active) {
+      // Clear suppression on the next tick if no click event fires (e.g. released off-button).
+      queueMicrotask(() => { suppressNextRankClick = false; });
+      if (target && target.id !== state.rowId) {
+        props.onAction(state.rowId, target.before ? `move-before:${target.id}` : `move-after:${target.id}`);
+      }
+    }
+  }
+
+  function onWindowPointerCancel(event: PointerEvent): void {
+    if (!pointerDrag || event.pointerId !== pointerDrag.pointerId) return;
+    clearRowDrag();
+    suppressNextRankClick = false;
+  }
+
+  function onRankClickCapture(event: MouseEvent): void {
+    if (!suppressNextRankClick) return;
+    suppressNextRankClick = false;
     event.preventDefault();
     event.stopPropagation();
-    props.onAction(sourceId, before ? `move-before:${row.id}` : `move-after:${row.id}`);
   }
   const queueId = untrack(() => props.queueId);
   const openLogRowIds = untrack(() => props.rowsView?.logs) ?? new SvelteSet<string>();
@@ -357,7 +396,20 @@
   }
 </script>
 
-<svelte:window onclick={handleWindowClick} onkeydown={handleWindowKeydown} />
+<svelte:window
+  onclick={handleWindowClick}
+  onkeydown={(event) => {
+    if (event.key === 'Escape' && pointerDrag) {
+      clearRowDrag();
+      suppressNextRankClick = false;
+      return;
+    }
+    handleWindowKeydown(event);
+  }}
+  onpointermove={onWindowPointerMove}
+  onpointerup={onWindowPointerUp}
+  onpointercancel={onWindowPointerCancel}
+/>
 
 {#snippet rowActions(row: QueuePageRow)}
   <div class="tc-row-actions qp-actions-slots">
@@ -543,9 +595,6 @@
               data-job-id={row.id}
               style="cursor:pointer;"
               tabindex="-1"
-              ondragover={(event) => onRowDragOver(event, row)}
-              ondragleave={(event) => onRowDragLeave(event, row)}
-              ondrop={(event) => onRowDrop(event, row)}
               onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }}
               oncontextmenu={(event) => openContextMenu(event, row)}
               onclick={(event) => {
@@ -557,7 +606,7 @@
                 if (event.target instanceof Element && event.target.closest('input')) return;
                 if (!row.busy) props.onToggle(row.id, !row.checked);
               }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} title={row.busy ? 'Cannot select while job is active' : `Select ${row.name}`} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
-              {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" class:qp-rank-drag={reorderable} role={reorderable ? 'group' : undefined} aria-label={reorderable ? `Position ${row.rank}, drag to reorder ${row.name}` : undefined} style="gap:2px;" draggable={reorderable} title={reorderable ? 'Drag to reorder queued job' : undefined} ondragstart={(event) => onRankDragStart(event, row)} ondragend={clearRowDrag}><span class="muted" style="min-width:16px;">{row.rank}</span>
+              {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank" class:qp-rank-drag={reorderable} onpointerdown={(event) => onRankPointerDown(event, row)} onclickcapture={onRankClickCapture}><div class="inline-row" class:qp-rank-drag={reorderable} style="gap:2px;" title={reorderable ? 'Drag to reorder queued job' : undefined}><span class="muted" style="min-width:16px;">{row.rank}</span>
                 {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
                 {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
               </div></td>{/if}
@@ -701,7 +750,7 @@
       {@const compression = compressionById.get(row.id) ?? row.compression}
       {@const bitrateDiff = bitrateById.get(row.id) ?? row.bitrateDiff}
       <tbody>
-        <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:qp-is-dragging={draggingRowId === row.id} class:qp-drop-before={dragTarget?.id === row.id && dragTarget.before} class:qp-drop-after={dragTarget?.id === row.id && !dragTarget.before} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" tabindex="-1" ondragover={(event) => onRowDragOver(event, row)} ondragleave={(event) => onRowDragLeave(event, row)} ondrop={(event) => onRowDrop(event, row)} onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }} oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
+        <tr class="tc-row" class:selected={row.selected} class:qp-row-highlight={Boolean(row.highlighted)} class:qp-is-dragging={draggingRowId === row.id} class:qp-drop-before={dragTarget?.id === row.id && dragTarget.before} class:qp-drop-after={dragTarget?.id === row.id && !dragTarget.before} class:menu-open={openMenuRowId === row.id || ctxMenu?.rowId === row.id} hidden={!row.visible} data-job-id={row.id} style="cursor:pointer;" tabindex="-1" onkeydown={(event) => { if (contextMenuKey(event)) openContextMenu(event, row); }} oncontextmenu={(event) => openContextMenu(event, row)} onclick={(event) => {
           if (event.target instanceof Element && event.target.closest('button, input, a, .col-chk, .qp-row-menu-wrap, .tc-error-msg, .tc-tolerant-advice, .tc-error-log-wrap')) return;
           props.onSelect(row.id);
         }}>
@@ -709,7 +758,7 @@
             if (event.target instanceof Element && event.target.closest('input')) return;
             if (!row.busy) props.onToggle(row.id, !row.checked);
           }}><input type="checkbox" class="qp-row-chk" checked={row.checked} disabled={row.busy} title={row.busy ? 'Cannot select while job is active' : `Select ${row.name}`} aria-label={`Select ${row.name}`} onchange={(event) => props.onToggle(row.id, event.currentTarget.checked)} /></td>
-          {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank"><div class="inline-row" class:qp-rank-drag={reorderable} role={reorderable ? 'group' : undefined} aria-label={reorderable ? `Position ${row.rank}, drag to reorder ${row.name}` : undefined} style="gap:2px;" draggable={reorderable} title={reorderable ? 'Drag to reorder queued job' : undefined} ondragstart={(event) => onRankDragStart(event, row)} ondragend={clearRowDrag}><span class="muted" style="min-width:16px;">{row.rank}</span>
+          {#if visibleCols.rank}<td class="tabular-nums col-rank" data-column="rank" class:qp-rank-drag={reorderable} onpointerdown={(event) => onRankPointerDown(event, row)} onclickcapture={onRankClickCapture}><div class="inline-row" class:qp-rank-drag={reorderable} style="gap:2px;" title={reorderable ? 'Drag to reorder queued job' : undefined}><span class="muted" style="min-width:16px;">{row.rank}</span>
             {#if row.canMoveUp}<button type="button" class="btn btn-ghost btn-sm qp-mv-up" title="Move earlier" aria-label={`Move ${row.name} earlier`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-up')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg></button>{/if}
             {#if row.canMoveDown}<button type="button" class="btn btn-ghost btn-sm qp-mv-dn" title="Move later" aria-label={`Move ${row.name} later`} style="padding:0 3px;" onclick={() => props.onAction(row.id, 'move-down')}><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg></button>{/if}
           </div></td>{/if}
@@ -829,6 +878,10 @@
   </div>
 {/if}
 
+{#if dragGhost}
+  <div class="qp-drag-ghost" style:left={`${dragGhost.x}px`} style:top={`${dragGhost.y}px`}>{dragGhost.label}</div>
+{/if}
+
 <style>
   .qp-recipe-btn {
     display: block;
@@ -850,9 +903,28 @@
   }
   .qp-rank-drag {
     cursor: grab;
+    user-select: none;
+    touch-action: none;
   }
   .qp-rank-drag:active {
     cursor: grabbing;
+  }
+  .qp-drag-ghost {
+    position: fixed;
+    z-index: 9999;
+    pointer-events: none;
+    max-width: 260px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: var(--surface-3, var(--surface-2));
+    border: 1px solid var(--accent);
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 500;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
   }
   .qp-is-dragging > td:not(.qp-merged-video-cell) {
     opacity: 0.45;

@@ -229,8 +229,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
 }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .btn-secondary { background: var(--surface-2); }
+.btn-secondary:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, var(--surface-2)); }
 .btn-ghost { border-color: transparent; background: transparent; }
-.btn-ghost:hover:not(:disabled) { background: var(--surface-2); }
+.btn-ghost:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, transparent); }
 .btn-danger-outline { border-color: var(--err); color: var(--err); }
 .btn-stop-quiet {
   border-color: transparent;

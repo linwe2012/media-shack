@@ -6,6 +6,14 @@
   import ProgressBar from "../components/ProgressBar.svelte";
   import SegmentedControl from "../components/SegmentedControl.svelte";
   import SwitchRow from "../components/SwitchRow.svelte";
+  import ChapterTimelineBar from "./ChapterTimelineBar.svelte";
+  import MergeTimelineBar from "./MergeTimelineBar.svelte";
+  import {
+    analyzeChapters,
+    buildMergeTimeline,
+    generateChaptersFromClips,
+    generateEvenlySpacedChapters,
+  } from "./timeline-helpers";
   import {
     editWorkspaceState,
     formatChapterLines,
@@ -74,6 +82,11 @@
   let chapterFormError = $state<string | null>(null);
   let chaptersImportOpen = $state(false);
   let chaptersImportText = $state("");
+  let chaptersUndoDraft = $state<ChapterDraftRow[] | null>(null);
+  let autoSplitOpen = $state(false);
+  let autoSplitCount = $state(4);
+  let focusedChapterUid = $state<number | null>(null);
+  const chapterTitleEls = new Map<number, HTMLInputElement>();
   let chaptersContainer = $state<ContainerFormat>("mkv");
   let chaptersOutputPath = $state("");
 
@@ -123,6 +136,9 @@
       chaptersInspectError = null;
       lastInspectedChaptersPath = "";
       chaptersDraft = [];
+      chaptersUndoDraft = null;
+      autoSplitOpen = false;
+      focusedChapterUid = null;
       chaptersOutputPath = "";
       chapterFormError = null;
       lastResult = null;
@@ -200,6 +216,20 @@
 
   const chaptersJob = $derived(chaptersJobId ? (jobById.get(chaptersJobId) ?? null) : null);
   const chaptersIsTs = $derived(chaptersJob ? isMpegTsPath(chaptersJob.source_path) : false);
+  const mergeTimeline = $derived(buildMergeTimeline(selectedMergeClips, preflight?.clips));
+  const chapterDurationSecs = $derived(
+    chaptersInspection?.duration_secs ?? chaptersJob?.probe?.format.duration_secs ?? null,
+  );
+  const chapterValidation = $derived(analyzeChapters(chaptersDraft, chapterDurationSecs));
+  const mergeClipsForChapters = $derived.by(() => {
+    if (selectedMergeClips.length < 2) return [];
+    const items: Array<{ path: string; durationSecs: number }> = [];
+    for (const seg of mergeTimeline.segments) {
+      if (seg.durationSecs == null || seg.durationSecs <= 0) return [];
+      items.push({ path: seg.path, durationSecs: seg.durationSecs });
+    }
+    return items;
+  });
 
   $effect(() => {
     if (editWorkspaceState.activeTool !== "merge") return;
@@ -278,6 +308,8 @@
         timeText: formatChapterTimestamp(c.start_secs),
         title: c.title,
       }));
+      chaptersUndoDraft = null;
+      focusedChapterUid = null;
       chaptersImportText = formatChapterLines(insp.chapters);
     } catch (err) {
       if (chaptersJob?.source_path === path) {
@@ -358,7 +390,102 @@
   }
 
   function clearAllChapters(): void {
+    if (chaptersDraft.length > 0) snapshotChaptersForUndo();
     chaptersDraft = [];
+    focusedChapterUid = null;
+    chapterFormError = null;
+  }
+
+  function snapshotChaptersForUndo(): void {
+    chaptersUndoDraft = chaptersDraft.map((r) => ({ ...r }));
+  }
+
+  function undoChaptersChange(): void {
+    if (!chaptersUndoDraft) return;
+    chaptersDraft = chaptersUndoDraft;
+    chaptersUndoDraft = null;
+    focusedChapterUid = null;
+    chapterFormError = null;
+  }
+
+  function registerChapterTitleInput(node: HTMLInputElement, uid: number) {
+    chapterTitleEls.set(uid, node);
+    return {
+      update(nextUid: number) {
+        if (nextUid !== uid) {
+          chapterTitleEls.delete(uid);
+          uid = nextUid;
+          chapterTitleEls.set(uid, node);
+        }
+      },
+      destroy() {
+        chapterTitleEls.delete(uid);
+      },
+    };
+  }
+
+  function focusChapterRow(uid: number): void {
+    focusedChapterUid = uid;
+    const input = chapterTitleEls.get(uid);
+    if (input) {
+      input.scrollIntoView({ block: "nearest" });
+      input.focus({ preventScroll: true });
+    }
+  }
+
+  function scrubChapterTime(uid: number, timeText: string): void {
+    chaptersDraft = chaptersDraft.map((row) =>
+      row.uid === uid ? { ...row, timeText } : row,
+    );
+    chapterFormError = null;
+  }
+
+  const safeAutoSplitCount = $derived(
+    Math.max(2, Math.min(24, Math.round(Number(autoSplitCount) || 4))),
+  );
+
+  function applyEvenlySpacedChapters(): void {
+    if (chapterDurationSecs == null || chapterDurationSecs <= 0) return;
+    const generated = generateEvenlySpacedChapters(chapterDurationSecs, safeAutoSplitCount);
+    if (generated.length === 0) return;
+    snapshotChaptersForUndo();
+    chaptersDraft = generated.map((g) => ({
+      uid: nextChapterUid++,
+      timeText: g.timeText,
+      title: g.title,
+    }));
+    autoSplitOpen = false;
+    chapterFormError = null;
+  }
+
+  function applyChaptersFromMergeClips(): void {
+    if (mergeClipsForChapters.length < 2) return;
+    const generated = generateChaptersFromClips(mergeClipsForChapters);
+    if (generated.length === 0) return;
+    snapshotChaptersForUndo();
+    chaptersDraft = generated.map((g) => ({
+      uid: nextChapterUid++,
+      timeText: g.timeText,
+      title: g.title,
+    }));
+    autoSplitOpen = false;
+    chapterFormError = null;
+  }
+
+  function removeOutOfRangeChapters(): void {
+    if (chapterValidation.outOfRangeUids.length === 0) return;
+    const drop = new Set(chapterValidation.outOfRangeUids);
+    snapshotChaptersForUndo();
+    chaptersDraft = chaptersDraft.filter((row) => !drop.has(row.uid));
+    chapterFormError = null;
+  }
+
+  function addOpeningChapter(): void {
+    snapshotChaptersForUndo();
+    chaptersDraft = [
+      { uid: nextChapterUid++, timeText: "00:00", title: "Intro" },
+      ...chaptersDraft,
+    ];
     chapterFormError = null;
   }
 
@@ -398,6 +525,7 @@
       chapterFormError = parsed.error;
       return;
     }
+    if (chaptersDraft.length > 0) snapshotChaptersForUndo();
     chaptersDraft = parsed.chapters.map((c) => ({
       uid: nextChapterUid++,
       timeText: formatChapterTimestamp(c.start_secs),
@@ -1042,6 +1170,15 @@
           </div>
         </div>
 
+        {#if selectedMergeClips.length > 0}
+          <MergeTimelineBar
+            summary={mergeTimeline}
+            selectedJobId={editWorkspaceState.selectedJobId}
+            showChapterBoundaries={addChapters && mergeMode !== "seamless_ts"}
+            onselect={(jobId) => hooks?.selectJob(jobId)}
+          />
+        {/if}
+
         <div class="edit-clip-list" role="list">
           {#each orderedClips as clip, idx (clip.id)}
             {@const checked = includedIds.has(clip.id)}
@@ -1389,6 +1526,9 @@
               onclick={() => {
                 chaptersJobId = clip.id;
                 chaptersOutputPath = "";
+                chaptersUndoDraft = null;
+                autoSplitOpen = false;
+                focusedChapterUid = null;
                 hooks?.selectJob(clip.id);
               }}
             >
@@ -1414,7 +1554,23 @@
       <div class="edit-card edit-options-card">
         <div class="edit-row-between" style="gap:8px;flex-wrap:wrap;">
           <span class="setup-kicker" style="margin:0;">Chapter Markers ({chaptersDraft.length})</span>
-          <div class="inline-row" style="gap:4px;">
+          <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
+            {#if chaptersUndoDraft}
+              <button type="button" class="btn btn-sm btn-ghost" onclick={undoChaptersChange} title="Restore previous chapter list">
+                Undo
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              disabled={!chaptersJob || (chapterDurationSecs == null && mergeClipsForChapters.length < 2)}
+              title={chapterDurationSecs != null || mergeClipsForChapters.length >= 2
+                ? "Generate evenly spaced chapters or derive from merge clip durations"
+                : "Video duration unavailable"}
+              onclick={() => { autoSplitOpen = !autoSplitOpen; }}
+            >
+              {autoSplitOpen ? "Hide Auto-Split" : "Auto-Split…"}
+            </button>
             <button
               type="button"
               class="btn btn-sm btn-ghost"
@@ -1492,6 +1648,54 @@
           </button>
         </div>
 
+        {#if autoSplitOpen}
+          <div class="edit-import-box edit-autosplit-box">
+            <div class="edit-row-between" style="gap:8px;flex-wrap:wrap;">
+              <label class="inline-row" style="gap:6px;font-size:11.5px;">
+                <span class="field-label" style="margin:0;">Evenly spaced chapters</span>
+                <input
+                  type="number"
+                  class="full-input mono tabular-nums"
+                  style="width:62px;"
+                  min="2"
+                  max="24"
+                  step="1"
+                  aria-label="Number of evenly spaced chapters"
+                  bind:value={autoSplitCount}
+                />
+              </label>
+              <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-secondary"
+                  disabled={chapterDurationSecs == null || chapterDurationSecs <= 0}
+                  title={chapterDurationSecs != null && chapterDurationSecs > 0
+                    ? `Split ${formatChapterTimestamp(chapterDurationSecs)} into ${safeAutoSplitCount} equal chapters`
+                    : "Video duration is required to split evenly"}
+                  onclick={applyEvenlySpacedChapters}
+                >
+                  Generate {safeAutoSplitCount}
+                </button>
+                {#if mergeClipsForChapters.length >= 2}
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    title={`Create chapters from the ${mergeClipsForChapters.length} checked clips in Merge`}
+                    onclick={applyChaptersFromMergeClips}
+                  >
+                    From merge clips ({mergeClipsForChapters.length})
+                  </button>
+                {/if}
+              </div>
+            </div>
+            {#if chapterDurationSecs != null && chapterDurationSecs > 0}
+              <div class="muted tabular-nums" style="font-size:11px;">
+                Interval: ~{formatChapterTimestamp(chapterDurationSecs / safeAutoSplitCount)} across {formatChapterTimestamp(chapterDurationSecs)}. Replacing your draft can be undone.
+              </div>
+            {/if}
+          </div>
+        {/if}
+
         {#if chaptersImportOpen}
           <div class="edit-import-box">
             <label class="field-label" for="edit-chapters-bulk">YouTube-style Chapter List (one per line: MM:SS Title)</label>
@@ -1517,31 +1721,101 @@
           <div style="color:var(--err);font-size:11.5px;">{chapterFormError}</div>
         {/if}
 
+        {#if chaptersDraft.length > 0}
+          <ChapterTimelineBar
+            report={chapterValidation}
+            focusedUid={focusedChapterUid}
+            onfocusrow={focusChapterRow}
+            onbegindrag={snapshotChaptersForUndo}
+            onscrubtime={scrubChapterTime}
+          />
+        {/if}
+
+        {#if chapterValidation.invalidCount > 0 || chapterValidation.duplicateUids.length > 0 || chapterValidation.outOfRangeUids.length > 0 || chapterValidation.outOfOrder || chapterValidation.leadingGapSecs > 0}
+          <div
+            class="edit-chap-validation"
+            class:is-err={chapterValidation.invalidCount > 0 || chapterValidation.duplicateUids.length > 0 || chapterValidation.outOfRangeUids.length > 0}
+            class:is-warn={chapterValidation.invalidCount === 0 && chapterValidation.duplicateUids.length === 0 && chapterValidation.outOfRangeUids.length === 0 && chapterValidation.outOfOrder}
+            role="status"
+            aria-live="polite"
+          >
+            <div class="edit-chap-val-msgs tabular-nums">
+              {#if chapterValidation.invalidCount > 0}
+                <span>{chapterValidation.invalidCount} invalid timestamp{chapterValidation.invalidCount === 1 ? "" : "s"}.</span>
+              {/if}
+              {#if chapterValidation.duplicateTimestamps.length > 0}
+                <span>Duplicate / overlapping at {chapterValidation.duplicateTimestamps.join(", ")}.</span>
+              {/if}
+              {#if chapterValidation.outOfRangeUids.length > 0 && chapterDurationSecs != null}
+                <span>{chapterValidation.outOfRangeUids.length} marker{chapterValidation.outOfRangeUids.length === 1 ? "" : "s"} past video end ({formatChapterTimestamp(chapterDurationSecs)}).</span>
+              {/if}
+              {#if chapterValidation.outOfOrder}
+                <span>Chapters are out of chronological order.</span>
+              {/if}
+              {#if chapterValidation.invalidCount === 0 && chapterValidation.duplicateUids.length === 0 && chapterValidation.outOfRangeUids.length === 0 && !chapterValidation.outOfOrder && chapterValidation.leadingGapSecs > 0}
+                <span class="muted">First chapter starts at {formatChapterTimestamp(chapterValidation.leadingGapSecs)}.</span>
+              {/if}
+            </div>
+            <div class="inline-row" style="gap:4px;flex-shrink:0;">
+              {#if chapterValidation.outOfOrder}
+                <button type="button" class="btn btn-sm btn-ghost" onclick={sortChaptersByTime}>Sort</button>
+              {/if}
+              {#if chapterValidation.outOfRangeUids.length > 0}
+                <button type="button" class="btn btn-sm btn-ghost" onclick={removeOutOfRangeChapters}>Remove past end</button>
+              {/if}
+              {#if chapterValidation.leadingGapSecs > 0}
+                <button type="button" class="btn btn-sm btn-ghost" onclick={addOpeningChapter}>+ 00:00</button>
+              {/if}
+            </div>
+          </div>
+        {/if}
+
         <div class="edit-chapter-list" role="list">
           {#if chaptersDraft.length === 0}
             <div class="edit-empty-chapters muted">
               {#if chaptersInspection && chaptersInspection.chapters.length > 0}
                 All chapters removed from draft. Save to write a clean copy with chapters stripped, or add new markers above.
               {:else}
-                No chapter markers yet. Add a timestamp and title above, or paste a list via <strong>Import / Export List</strong>.
+                No chapter markers yet. Add a timestamp and title above, generate evenly spaced markers via <strong>Auto-Split…</strong>, or paste a list via <strong>Import / Export List</strong>.
               {/if}
             </div>
           {:else}
             {#each chaptersDraft as row, idx (row.uid)}
-              <div class="edit-chapter-row" role="listitem">
+              {@const issue = chapterValidation.rowIssuesByUid[row.uid]}
+              {@const spanDur = chapterValidation.spanDurationByUid[row.uid]}
+              <div
+                class="edit-chapter-row"
+                class:is-focused={focusedChapterUid === row.uid}
+                class:is-issue={Boolean(issue)}
+                role="listitem"
+              >
                 <span class="edit-clip-idx mono muted">{idx + 1}</span>
                 <input
                   type="text"
                   class="full-input mono edit-chapter-time"
                   aria-label={`Chapter ${idx + 1} timestamp`}
+                  aria-invalid={issue ? true : undefined}
+                  title={issue?.message}
                   bind:value={row.timeText}
+                  onfocus={() => { focusedChapterUid = row.uid; }}
                 />
                 <input
                   type="text"
                   class="full-input edit-chapter-title"
                   aria-label={`Chapter ${idx + 1} title`}
+                  use:registerChapterTitleInput={row.uid}
                   bind:value={row.title}
+                  onfocus={() => { focusedChapterUid = row.uid; }}
                 />
+                {#if issue}
+                  <span class="edit-chap-pill is-err" title={issue.message}>
+                    {issue.kind === "invalid" ? "Invalid" : issue.kind === "duplicate" ? "Overlap" : "Past end"}
+                  </span>
+                {:else if spanDur != null}
+                  <span class="edit-chap-dur muted tabular-nums" title="Chapter span duration">
+                    {formatChapterTimestamp(spanDur)}
+                  </span>
+                {/if}
                 <button
                   type="button"
                   class="btn btn-sm btn-ghost"
@@ -1630,7 +1904,7 @@
   .edit-ws-title {
     margin: 0;
     font-size: 15px;
-    font-weight: 700;
+    font-weight: 600;
   }
 
   .edit-ws-sub {
@@ -1812,6 +2086,76 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    padding: 2px 4px;
+    border-radius: 7px;
+  }
+
+  .edit-chapter-row.is-focused {
+    background: var(--accent-soft, color-mix(in srgb, var(--accent) 10%, transparent));
+  }
+
+  .edit-chapter-row.is-issue {
+    background: color-mix(in srgb, var(--err) 8%, transparent);
+  }
+
+  .edit-chapter-row.is-issue .edit-chapter-time {
+    border-color: var(--err);
+  }
+
+  .edit-chap-dur {
+    font-size: 10.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+    min-width: 38px;
+    text-align: right;
+  }
+
+  .edit-chap-pill {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 999px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .edit-chap-pill.is-err {
+    background: color-mix(in srgb, var(--err) 14%, transparent);
+    color: var(--err);
+  }
+
+  .edit-chap-validation {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    font-size: 11px;
+    line-height: 1.35;
+  }
+
+  .edit-chap-validation.is-err {
+    background: color-mix(in srgb, var(--err) 10%, var(--surface-2));
+    color: var(--err);
+  }
+
+  .edit-chap-validation.is-warn {
+    background: color-mix(in srgb, var(--warn) 11%, var(--surface-2));
+    color: var(--warn);
+  }
+
+  .edit-chap-val-msgs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    min-width: 0;
+  }
+
+  .edit-autosplit-box {
+    gap: 5px;
   }
 
   .edit-chapter-time {

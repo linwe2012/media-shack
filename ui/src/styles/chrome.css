@@ -24,6 +24,12 @@
   --accent-border: rgba(39, 39, 42, 0.22);
   --accent-text: #18181B;
   --accent-progress: linear-gradient(90deg, #52525B 0%, #27272A 100%);
+  --compare-a: #2563EB;
+  --compare-a-fg: #FFFFFF;
+  --compare-b: #D97706;
+  --compare-b-fg: #FFFFFF;
+  --media-stage: #09090B;
+  --media-overlay-fg: #F4F4F2;
   --ok: #15803D;
   --warn: #B45309;
   --danger: #DC2626;
@@ -50,6 +56,12 @@
     --accent-border: rgba(244, 244, 242, 0.24);
     --accent-text: #F4F4F2;
     --accent-progress: linear-gradient(90deg, #A1A1AA 0%, #F4F4F2 100%);
+    --compare-a: #60A5FA;
+    --compare-a-fg: #0B1220;
+    --compare-b: #FBBF24;
+    --compare-b-fg: #141414;
+    --media-stage: #09090B;
+    --media-overlay-fg: #F4F4F2;
     --ok: #4ADE80;
     --warn: #FBBF24;
     --danger: #F87171;
@@ -76,6 +88,12 @@
   --accent-border: rgba(244, 244, 242, 0.24);
   --accent-text: #F4F4F2;
   --accent-progress: linear-gradient(90deg, #A1A1AA 0%, #F4F4F2 100%);
+  --compare-a: #60A5FA;
+  --compare-a-fg: #0B1220;
+  --compare-b: #FBBF24;
+  --compare-b-fg: #141414;
+  --media-stage: #09090B;
+  --media-overlay-fg: #F4F4F2;
   --ok: #4ADE80;
   --warn: #FBBF24;
   --danger: #F87171;

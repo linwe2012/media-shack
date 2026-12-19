@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { interfaceFonts, settingsView, type SettingsCachePreferences } from './settings-view.svelte';
   import { isLiveTask, previewConversion, previewInterrupted, previewStatus, tasksView } from './tasks-view.svelte';
   import ReviewPages from './components/ReviewPages.svelte';
@@ -22,11 +22,335 @@
   let aliasFrom = $state('');
   let aliasTo = $state('');
 
+  type SettingsSectionId =
+    | 'sandbox'
+    | 'appearance'
+    | 'status-bar'
+    | 'updates'
+    | 'tools'
+    | 'cache'
+    | 'privacy'
+    | 'ocr';
+
+  interface SettingsSearchEntry {
+    label: string;
+    keywords: string;
+    advanced?: boolean;
+  }
+
+  interface SettingsSectionMeta {
+    id: SettingsSectionId;
+    shortLabel: string;
+    title: string;
+    description: string;
+    entries: SettingsSearchEntry[];
+  }
+
+  let searchQuery = $state('');
+  let searchInputEl = $state<HTMLInputElement | null>(null);
+  let rootAnchorEl = $state<HTMLDivElement | null>(null);
+  let activeSectionId = $state<SettingsSectionId>('appearance');
+  let toolsSearchCollapsedQuery = $state<string | null>(null);
+  const sectionEls: Partial<Record<SettingsSectionId, HTMLElement>> = {};
+
+  function bindSection(id: SettingsSectionId) {
+    return (node: HTMLElement) => {
+      sectionEls[id] = node;
+      return () => {
+        if (sectionEls[id] === node) delete sectionEls[id];
+      };
+    };
+  }
+
+  const baseSections = $derived.by<SettingsSectionMeta[]>(() => {
+    const list: SettingsSectionMeta[] = [];
+    if (settingsView.isDevBuild) {
+      list.push({
+        id: 'sandbox',
+        shortLabel: 'Sandbox',
+        title: 'Sandbox Mode',
+        description: 'Isolated dev DB and local file access guard',
+        entries: [
+          {
+            label: 'Sandbox Mode',
+            keywords: 'dev only isolated database db local file folder access block external',
+          },
+        ],
+      });
+    }
+    list.push(
+      {
+        id: 'appearance',
+        shortLabel: 'Appearance',
+        title: 'Appearance & Theme',
+        description: 'Theme, accent palette, font, window material, and queue behavior',
+        entries: [
+          { label: 'Theme Mode', keywords: 'auto dark light high contrast color scheme night day accessibility' },
+          { label: 'Accent Color', keywords: 'neutral amber sage custom hex swatch color palette picker' },
+          { label: 'Interface Font', keywords: 'inter system arial verdana typography font family' },
+          { label: 'Window Material', keywords: 'opaque classic blur acrylic mica liquid glass regular clear macos windows backdrop' },
+          { label: 'Title Bar Transparency', keywords: 'titlebar transparency opacity slider backdrop' },
+          { label: 'Background Transparency', keywords: 'background bg transparency opacity slider backdrop' },
+          { label: 'Show inline preview', keywords: 'embedded side panel preview thumbnail warming' },
+          { label: 'Auto-retry interrupted queue items', keywords: 'restart recovery ready interrupted retry' },
+          { label: 'Auto-resume queue on launch', keywords: 'startup launch continue running waiting resume' },
+          { label: 'Confirm before replacing original', keywords: 'replace original completed output confirm prompt muted' },
+          { label: 'Confirm replace when output is larger', keywords: 'larger encoded output confirm prompt replace' },
+          { label: 'Permanently delete original on replace', keywords: 'trash os trash share permanent delete original' },
+          { label: 'Reset permanent replacement confirmations', keywords: 'reset permanent replace confirmation dialog' },
+          { label: 'Table Font Size', keywords: '10px 11px 12px 13px 14px queue explore library text size table' },
+        ],
+      },
+      {
+        id: 'status-bar',
+        shortLabel: 'Status Bar',
+        title: 'Bottom Status Bar',
+        description: 'Footer visibility and live telemetry readouts',
+        entries: [
+          { label: 'Show bottom status bar', keywords: 'footer visibility power background progress scheduler ffmpeg status' },
+          { label: 'Show live CPU usage', keywords: 'telemetry cpu utilization percent whole-system' },
+        ],
+      },
+      {
+        id: 'updates',
+        shortLabel: 'Updates',
+        title: 'Software Updates',
+        description: 'Release checks, downloads, and installer actions',
+        entries: [
+          { label: 'Software Updates', keywords: 'version release notes github update restart open reveal installer download' },
+          { label: 'Check for updates on launch', keywords: 'auto update startup launch check now' },
+        ],
+      },
+      {
+        id: 'tools',
+        shortLabel: 'Tools & AI',
+        title: 'Resource Downloader & Local Intelligence',
+        description: 'FFmpeg/ffprobe, optional CLI helpers, and local ONNX engines',
+        entries: [
+          { label: 'FFmpeg & ffprobe Source', keywords: 'system auto app-managed custom path binaries configure ffmpeg ffprobe download' },
+          { label: 'Backup Catalog', keywords: 'sqlite database export backup save' },
+          { label: 'Advanced Tools, Reinstall & Optional CLI', keywords: 'exiftool par2 optional cli helper reinstall metadata parity', advanced: true },
+          { label: 'OCR & Watermark Engine', keywords: 'pp-ocrv6 rust ai classical heuristic languages download model ocr watermark' },
+          { label: 'Visual Tagging & Similarity Engine', keywords: 'siglip 2 onnx rust ai classical color edge vectors download model vision' },
+          { label: 'Face Grouping Engine', keywords: 'yunet mobilefacenet arcface resnet-50 512-dim ai fast quality classical download model face' },
+        ],
+      },
+      {
+        id: 'cache',
+        shortLabel: 'Cache',
+        title: 'Cache Management',
+        description: 'Disk caches, database entries, and preview encryption',
+        entries: [
+          { label: 'Cache Management', keywords: 'disk database clear all refresh delete empty size' },
+          { label: 'Encrypt preview cache', keywords: 'thumbnails storyboards analysis frames 480p preview clips encryption protect' },
+        ],
+      },
+      {
+        id: 'privacy',
+        shortLabel: 'Privacy',
+        title: 'Privacy & Optional Intelligence',
+        description: 'Local-only processing, face clustering, and LLM endpoint',
+        entries: [
+          { label: 'Encrypt preview cache', keywords: 'encryption privacy thumbnails storyboards preview clips' },
+          { label: 'Anonymous Face Grouping', keywords: 'opt-in local face clustering organize people privacy' },
+          { label: 'Local LLM Assistant', keywords: 'ollama lm studio openai-compat endpoint url model api key remote server assistant' },
+        ],
+      },
+      {
+        id: 'ocr',
+        shortLabel: 'OCR Queue',
+        title: 'OCR & Watermark Review Queue',
+        description: 'Creator alias mapping and detected watermark review',
+        entries: [
+          { label: 'OCR & Watermark Review Queue', keywords: 'pending approve reject creator tag watermark detection review' },
+          { label: 'OCR Alias Mapping', keywords: 'alias canonical creator watermark map save' },
+        ],
+      },
+    );
+    return list;
+  });
+
+  const normalizedQuery = $derived(searchQuery.trim().toLowerCase());
+  const queryTokens = $derived(normalizedQuery ? normalizedQuery.split(/\s+/).filter(Boolean) : []);
+
+  interface SectionMatchInfo {
+    matched: boolean;
+    hint: string | null;
+    matchedAdvancedTools: boolean;
+  }
+
+  const sectionMatches = $derived.by<Record<SettingsSectionId, SectionMatchInfo>>(() => {
+    const out = {} as Record<SettingsSectionId, SectionMatchInfo>;
+    const tokens = queryTokens;
+    for (const sec of baseSections) {
+      if (tokens.length === 0) {
+        out[sec.id] = { matched: true, hint: null, matchedAdvancedTools: false };
+        continue;
+      }
+
+      const dynamicEntries: SettingsSearchEntry[] = [];
+      if (sec.id === 'tools' && settingsView.resourceCatalog) {
+        for (const item of settingsView.resourceCatalog.items) {
+          dynamicEntries.push({
+            label: item.name,
+            keywords: `${item.description} ${item.source_label} ${item.id}`,
+            advanced: !item.required,
+          });
+        }
+      } else if (sec.id === 'cache' && settingsView.cacheOverview) {
+        for (const cat of settingsView.cacheOverview.categories) {
+          dynamicEntries.push({
+            label: cat.label,
+            keywords: `${cat.description} ${cat.id}`,
+          });
+        }
+      } else if (sec.id === 'ocr' && settingsView.ocr.length > 0) {
+        for (const det of settingsView.ocr) {
+          dynamicEntries.push({
+            label: det.normalized_text,
+            keywords: `${det.classification} ${det.suggested_creator_tag ?? ''}`,
+          });
+        }
+      }
+
+      const allEntries = [...sec.entries, ...dynamicEntries];
+      const sectionHay = `${sec.title} ${sec.shortLabel} ${sec.description}`.toLowerCase();
+      const titleDirectMatch = tokens.every((t) => sectionHay.includes(t));
+
+      const matchedEntries = allEntries.filter((entry) => {
+        const hay = `${entry.label} ${entry.keywords}`.toLowerCase();
+        return tokens.every((t) => hay.includes(t));
+      });
+
+      const combinedHay = `${sectionHay} ${allEntries.map((e) => `${e.label} ${e.keywords}`).join(' ').toLowerCase()}`;
+      const matched = titleDirectMatch || matchedEntries.length > 0 || tokens.every((t) => combinedHay.includes(t));
+      const matchedAdvancedTools =
+        sec.id === 'tools' &&
+        matchedEntries.some((e) => e.advanced === true) &&
+        !matchedEntries.some((e) => !e.advanced) &&
+        !titleDirectMatch;
+
+      const hint = !titleDirectMatch && matchedEntries.length > 0
+        ? matchedEntries
+            .map((e) => e.label)
+            .filter((lbl, idx, arr) => lbl !== sec.title && arr.indexOf(lbl) === idx)
+            .slice(0, 2)
+            .join(', ') || null
+        : null;
+
+      out[sec.id] = { matched, hint, matchedAdvancedTools };
+    }
+    return out;
+  });
+
+  const matchedSectionIds = $derived(
+    baseSections.filter((s) => sectionMatches[s.id]?.matched).map((s) => s.id),
+  );
+  const visibleCount = $derived(matchedSectionIds.length);
+  const totalSectionCount = $derived(baseSections.length);
+  const effectiveToolsAdvancedOpen = $derived(
+    toolsAdvancedOpen ||
+      (Boolean(normalizedQuery) &&
+        Boolean(sectionMatches.tools?.matchedAdvancedTools) &&
+        toolsSearchCollapsedQuery !== normalizedQuery),
+  );
+
+  function isSectionVisible(id: SettingsSectionId): boolean {
+    if (!normalizedQuery) return true;
+    return Boolean(sectionMatches[id]?.matched);
+  }
+
+  function clearSearch(): void {
+    searchQuery = '';
+    toolsSearchCollapsedQuery = null;
+    searchInputEl?.focus();
+  }
+
+  function prefersReducedMotion(): boolean {
+    return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  async function jumpToSection(id: SettingsSectionId): Promise<void> {
+    if (normalizedQuery && !sectionMatches[id]?.matched) {
+      searchQuery = '';
+      toolsSearchCollapsedQuery = null;
+      await tick();
+    }
+    activeSectionId = id;
+    const node = sectionEls[id];
+    if (!node) return;
+    node.scrollIntoView({
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      block: 'start',
+    });
+  }
+
+  function onSearchKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (searchQuery) {
+        searchQuery = '';
+        toolsSearchCollapsedQuery = null;
+      } else {
+        searchInputEl?.blur();
+      }
+    } else if (event.key === 'Enter' && matchedSectionIds.length > 0) {
+      event.preventDefault();
+      void jumpToSection(matchedSectionIds[0]);
+    }
+  }
+
+  function toggleToolsAdvanced(): void {
+    if (!toolsAdvancedOpen && Boolean(normalizedQuery) && sectionMatches.tools?.matchedAdvancedTools && toolsSearchCollapsedQuery !== normalizedQuery) {
+      toolsSearchCollapsedQuery = normalizedQuery;
+      return;
+    }
+    toolsSearchCollapsedQuery = null;
+    toolsAdvancedOpen = !toolsAdvancedOpen;
+  }
+
   function closeUpdateMenu(): void { updateMenuOpen = false; }
 
   onMount(() => {
     document.addEventListener('click', closeUpdateMenu);
-    return () => document.removeEventListener('click', closeUpdateMenu);
+
+    const onSettingsShortcut = (event: KeyboardEvent) => {
+      if (event.key !== '/' || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (!rootAnchorEl || rootAnchorEl.offsetParent === null) return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+        return;
+      }
+      event.preventDefault();
+      searchInputEl?.focus();
+      searchInputEl?.select();
+    };
+    window.addEventListener('keydown', onSettingsShortcut);
+
+    let observer: IntersectionObserver | undefined;
+    const scrollRoot = rootAnchorEl?.closest('.settings-scroll-body') ?? null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          const visible = entries
+            .filter((e) => e.isIntersecting)
+            .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+          const topId = visible[0]?.target.getAttribute('data-settings-section') as SettingsSectionId | null;
+          if (topId) activeSectionId = topId;
+        },
+        { root: scrollRoot, rootMargin: '-96px 0px -55% 0px', threshold: 0 },
+      );
+      for (const el of Object.values(sectionEls)) {
+        if (el) observer.observe(el);
+      }
+    }
+
+    return () => {
+      document.removeEventListener('click', closeUpdateMenu);
+      window.removeEventListener('keydown', onSettingsShortcut);
+      observer?.disconnect();
+    };
   });
 
   import { formatBytesBinary as formatBytes } from './format-media';
@@ -121,8 +445,86 @@
   {/if}
 {/snippet}
 
+<div class="settings-nav-sticky" bind:this={rootAnchorEl} role="region" aria-label="Settings navigation and search">
+  <nav class="settings-jump-strip" aria-label="Settings sections">
+    {#each baseSections as sec (sec.id)}
+      {@const matched = isSectionVisible(sec.id)}
+      {@const isCurrent = matched && activeSectionId === sec.id}
+      <button
+        type="button"
+        class="settings-jump-pill"
+        class:active={isCurrent}
+        class:dimmed={Boolean(normalizedQuery) && !matched}
+        aria-current={isCurrent ? 'location' : undefined}
+        title={Boolean(normalizedQuery) && !matched ? `Clear search and jump to ${sec.title}` : `Jump to ${sec.title}`}
+        onclick={() => void jumpToSection(sec.id)}
+      >
+        <span>{sec.shortLabel}</span>
+        {#if sec.id === 'updates' && update?.update_available}
+          <span class="settings-jump-dot" aria-label="Update available"></span>
+        {:else if sec.id === 'ocr' && settingsView.ocr.length > 0}
+          <span class="settings-jump-badge tabular-nums">{settingsView.ocr.length}</span>
+        {/if}
+      </button>
+    {/each}
+  </nav>
+  <div class="settings-topbar-right">
+    <div class="settings-search-wrap">
+      <svg class="settings-search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="8" />
+        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+      </svg>
+      <input
+        bind:this={searchInputEl}
+        bind:value={searchQuery}
+        id="settings-search-input"
+        type="search"
+        class="settings-search-input"
+        placeholder="Search settings…"
+        aria-label="Search settings"
+        autocomplete="off"
+        spellcheck="false"
+        onkeydown={onSearchKeydown}
+      />
+      {#if normalizedQuery}
+        <span class="settings-search-count tabular-nums" aria-live="polite">
+          {visibleCount}/{totalSectionCount}
+        </span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm settings-search-clear"
+          onclick={clearSearch}
+        >Clear</button>
+      {:else}
+        <kbd class="settings-search-kbd" aria-hidden="true">/</kbd>
+      {/if}
+    </div>
+    <button
+      type="button"
+      class="btn btn-sm btn-secondary settings-back-btn"
+      title="Back to Resource Tabs"
+      onclick={() => emit('ms-settings-back')}
+    >← Back</button>
+  </div>
+</div>
+
+{#if normalizedQuery && visibleCount === 0}
+  <div class="card-panel settings-card settings-no-matches" role="status">
+    <div class="settings-no-matches-title">No settings matching &ldquo;{searchQuery.trim()}&rdquo;</div>
+    <div class="muted settings-card-sub">Try terms like theme, transparency, trash, updates, FFmpeg, ArcFace, cache, Ollama, or OCR.</div>
+    <button type="button" class="btn btn-secondary btn-sm" style="margin-top:10px;" onclick={clearSearch}>Clear search</button>
+  </div>
+{/if}
+
 {#if settingsView.isDevBuild}
-  <div class="card-panel settings-card settings-sandbox-card" class:sandbox-on={settingsView.devSandboxEnabled} class:sandbox-off={!settingsView.devSandboxEnabled}>
+  <div
+    class="card-panel settings-card settings-sandbox-card settings-section-anchor"
+    class:sandbox-on={settingsView.devSandboxEnabled}
+    class:sandbox-off={!settingsView.devSandboxEnabled}
+    data-settings-section="sandbox"
+    hidden={!isSectionVisible('sandbox')}
+    {@attach bindSection('sandbox')}
+  >
     <SwitchRow
       variant="row"
       id="st-dev-sandbox-mode"
@@ -140,9 +542,19 @@
   </div>
 {/if}
 
-<div class="card-panel settings-card">
+<div
+  class="card-panel settings-card settings-section-anchor"
+  data-settings-section="appearance"
+  hidden={!isSectionVisible('appearance')}
+  {@attach bindSection('appearance')}
+>
   <div class="settings-card-intro">
-    <h2 class="settings-card-title">Appearance &amp; Theme</h2>
+    <div class="settings-card-title-row">
+      <h2 class="settings-card-title">Appearance &amp; Theme</h2>
+      {#if normalizedQuery && sectionMatches.appearance?.hint}
+        <span class="settings-match-hint">Matched: {sectionMatches.appearance.hint}</span>
+      {/if}
+    </div>
     <div class="muted settings-card-sub">Choose light, dark, or high contrast mode, accent palette, and window transparency.</div>
   </div>
   <div class="settings-appearance-row">
@@ -360,9 +772,19 @@
   </div>
 </div>
 
-<div class="card-panel settings-card">
+<div
+  class="card-panel settings-card settings-section-anchor"
+  data-settings-section="status-bar"
+  hidden={!isSectionVisible('status-bar')}
+  {@attach bindSection('status-bar')}
+>
   <div class="settings-card-intro">
-    <h2 class="settings-card-title">Bottom Status Bar</h2>
+    <div class="settings-card-title-row">
+      <h2 class="settings-card-title">Bottom Status Bar</h2>
+      {#if normalizedQuery && sectionMatches['status-bar']?.hint}
+        <span class="settings-match-hint">Matched: {sectionMatches['status-bar'].hint}</span>
+      {/if}
+    </div>
     <div class="muted settings-card-sub">Configure footer visibility and live telemetry readouts.</div>
   </div>
   <div class="settings-toggles-grid">
@@ -381,11 +803,19 @@
   </div>
 </div>
 
-<div class="card-panel settings-card">
+<div
+  class="card-panel settings-card settings-section-anchor"
+  data-settings-section="updates"
+  hidden={!isSectionVisible('updates')}
+  {@attach bindSection('updates')}
+>
   <div class="inline-row" style="justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start;">
     <div style="min-width:0;">
       <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
         <h2 class="settings-card-title">Software Updates</h2>
+        {#if normalizedQuery && sectionMatches.updates?.hint}
+          <span class="settings-match-hint">Matched: {sectionMatches.updates.hint}</span>
+        {/if}
         {#if !settingsView.updateChecking && !settingsView.updateError}
           {#if settingsView.updateStatusMessage}
             <span class="badge badge-ok">{settingsView.updateStatusMessage}</span>
@@ -498,10 +928,20 @@
   />
 </div>
 
-<div class="card-panel settings-card">
+<div
+  class="card-panel settings-card settings-section-anchor"
+  data-settings-section="tools"
+  hidden={!isSectionVisible('tools')}
+  {@attach bindSection('tools')}
+>
   <div class="settings-card-head">
     <div class="min-w-0">
-      <h2 class="settings-card-title">Resource Downloader &amp; Local Intelligence</h2>
+      <div class="settings-card-title-row">
+        <h2 class="settings-card-title">Resource Downloader &amp; Local Intelligence</h2>
+        {#if normalizedQuery && sectionMatches.tools?.hint}
+          <span class="settings-match-hint">Matched: {sectionMatches.tools.hint}</span>
+        {/if}
+      </div>
       <div class="muted settings-card-sub">Download required FFmpeg/ffprobe binaries, optional CLI helpers (ExifTool, PAR2), and local AI ONNX models.</div>
     </div>
     <div class="inline-row" style="gap:6px;flex-wrap:wrap;">
@@ -581,14 +1021,14 @@
         type="button"
         class="btn btn-secondary btn-sm"
         style="width:100%;justify-content:space-between;"
-        aria-expanded={toolsAdvancedOpen}
-        onclick={() => { toolsAdvancedOpen = !toolsAdvancedOpen; }}
+        aria-expanded={effectiveToolsAdvancedOpen}
+        onclick={toggleToolsAdvanced}
       >
         <span>Advanced Tools, Reinstall &amp; Optional CLI ({otherItems.filter((i) => i.installed).length}/{otherItems.length} optional ready)</span>
-        <span>{toolsAdvancedOpen ? '▴' : '▾'}</span>
+        <span>{effectiveToolsAdvancedOpen ? '▴' : '▾'}</span>
       </button>
 
-      {#if toolsAdvancedOpen}
+      {#if effectiveToolsAdvancedOpen}
         <div class="settings-status-list" style="margin-top:8px;">
           {#each settingsView.resourceCatalog.items as item (item.id)}
             {@const itemBusy = settingsView.resourceDownloadingId === item.id || (settingsView.resourceDownloadingId === 'all_missing' && !item.installed)}
@@ -860,11 +1300,19 @@
   </div>
 </div>
 
-<div class="card-panel settings-card">
+<div
+  class="card-panel settings-card settings-section-anchor"
+  data-settings-section="cache"
+  hidden={!isSectionVisible('cache')}
+  {@attach bindSection('cache')}
+>
   <div class="settings-card-head">
     <div class="min-w-0">
       <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
         <h2 class="settings-card-title">Cache Management</h2>
+        {#if normalizedQuery && sectionMatches.cache?.hint}
+          <span class="settings-match-hint">Matched: {sectionMatches.cache.hint}</span>
+        {/if}
         {#if settingsView.cacheOverview}
           <span class="badge mono">{formatBytes(settingsView.cacheOverview.total_bytes)}</span>
         {:else if settingsView.cacheLoading}
@@ -958,9 +1406,19 @@
   {/if}
 </div>
 
-<div class="card-panel settings-card">
+<div
+  class="card-panel settings-card settings-section-anchor"
+  data-settings-section="privacy"
+  hidden={!isSectionVisible('privacy')}
+  {@attach bindSection('privacy')}
+>
   <div class="settings-card-intro">
-    <h2 class="settings-card-title">Privacy &amp; Optional Intelligence</h2>
+    <div class="settings-card-title-row">
+      <h2 class="settings-card-title">Privacy &amp; Optional Intelligence</h2>
+      {#if normalizedQuery && sectionMatches.privacy?.hint}
+        <span class="settings-match-hint">Matched: {sectionMatches.privacy.hint}</span>
+      {/if}
+    </div>
     <div class="muted settings-card-sub">All processing stays on your device unless you configure a remote API endpoint.</div>
   </div>
 
@@ -1032,12 +1490,20 @@
   </div>
 </div>
 
-<div class="card-panel settings-card">
+<div
+  class="card-panel settings-card settings-section-anchor"
+  data-settings-section="ocr"
+  hidden={!isSectionVisible('ocr')}
+  {@attach bindSection('ocr')}
+>
   <div class="settings-card-head">
     <div class="min-w-0">
       <div class="inline-row" style="gap:8px;flex-wrap:wrap;">
         <h2 class="settings-card-title">OCR &amp; Watermark Review Queue</h2>
         <span class="badge" class:badge-active={settingsView.ocr.length > 0}>{settingsView.ocr.length} pending</span>
+        {#if normalizedQuery && sectionMatches.ocr?.hint}
+          <span class="settings-match-hint">Matched: {sectionMatches.ocr.hint}</span>
+        {/if}
       </div>
       <div class="muted settings-card-sub">Map watermark aliases to canonical creators and approve detected tags.</div>
     </div>
@@ -1109,3 +1575,264 @@
     </ReviewPages>
   {/if}
 </div>
+
+<style>
+  .settings-nav-sticky {
+    position: sticky;
+    top: 0;
+    z-index: 8;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 16px;
+    margin: 0 0 2px;
+    min-height: 46px;
+    width: 100%;
+    border-radius: 0;
+    border-bottom: 1px solid var(--border);
+    background: color-mix(in srgb, var(--surface) 94%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  .settings-nav-sticky .settings-jump-strip {
+    flex: 1;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .settings-topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .settings-back-btn {
+    white-space: nowrap;
+    height: 30px;
+    flex-shrink: 0;
+  }
+
+  :global(:root[data-theme="high-contrast"]) .settings-nav-sticky {
+    background: var(--surface);
+    border-color: var(--border-strong);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .settings-search-wrap {
+    width: 220px;
+    max-width: 30vw;
+    min-width: 140px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 9px;
+    height: 30px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    transition: border-color var(--motion-press, 150ms) var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .settings-search-wrap:focus-within {
+    border-color: var(--accent-solid, var(--accent));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-solid, var(--accent)) 18%, transparent);
+  }
+
+  .settings-search-icon {
+    color: var(--muted, var(--text-muted));
+    flex-shrink: 0;
+  }
+
+  .settings-search-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    font-size: 13px;
+    box-shadow: none;
+    outline: none;
+  }
+
+  .settings-search-input:focus,
+  .settings-search-input:focus-visible {
+    border: none;
+    box-shadow: none;
+    outline: none;
+  }
+
+  .settings-search-input::placeholder {
+    color: var(--muted, var(--text-muted));
+  }
+
+  .settings-search-input::-webkit-search-cancel-button {
+    display: none;
+  }
+
+  .settings-search-count {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted, var(--text-muted));
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .settings-search-clear {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .settings-search-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--muted, var(--text-muted));
+    font-family: var(--mono);
+    font-size: 10px;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+
+  .settings-jump-strip {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .settings-jump-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted, var(--text-muted));
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background-color var(--motion-press, 150ms) var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--motion-press, 150ms) var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1)),
+      border-color var(--motion-press, 150ms) var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1)),
+      opacity var(--motion-press, 150ms) var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .settings-jump-pill:hover {
+    color: var(--text);
+    background: color-mix(in srgb, var(--text) 8%, transparent);
+  }
+
+  .settings-jump-pill.active {
+    color: var(--text);
+    background: color-mix(in srgb, var(--text) 10%, transparent);
+    border-color: var(--border);
+    font-weight: 600;
+  }
+
+  :global(:root[data-theme="high-contrast"]) .settings-jump-pill.active {
+    background: var(--accent-solid, var(--accent));
+    color: var(--accent-solid-text, var(--accent-fg));
+    border-color: var(--accent-solid, var(--accent));
+  }
+
+  .settings-jump-pill.dimmed {
+    opacity: 0.42;
+  }
+
+  .settings-jump-pill.dimmed:hover {
+    opacity: 0.9;
+  }
+
+  .settings-jump-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+
+  .settings-jump-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--text) 12%, transparent);
+    color: var(--text);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1;
+  }
+
+  .settings-section-anchor {
+    scroll-margin-top: 104px;
+  }
+
+  .settings-section-anchor[hidden] {
+    display: none !important;
+  }
+
+  .settings-card-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .settings-match-hint {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent-solid, var(--accent)) 11%, transparent);
+    color: var(--muted, var(--text-muted));
+    font-size: 11px;
+    font-weight: 500;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .settings-no-matches {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    padding: 28px 16px;
+  }
+
+  .settings-no-matches-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .settings-search-wrap,
+    .settings-jump-pill {
+      transition: none;
+    }
+  }
+</style>

@@ -4,6 +4,7 @@
   import { showToast } from "../chrome/chrome.svelte";
   import ProgressBar from "../components/ProgressBar.svelte";
   import SegmentedControl from "../components/SegmentedControl.svelte";
+  import PlaygroundTradeoffChart from "./PlaygroundTradeoffChart.svelte";
   import { formatBytes } from "../format-media";
   import {
     buildCodecMatrices, matrixSetting, matrixSettingOptions, matrixSize, matrixQualityError, isSharedMatrixSetting,
@@ -2081,6 +2082,18 @@
           </div>
         </div>
 
+        <!-- Tradeoff Scatter & Pareto Frontier (all completed variants) -->
+        <PlaygroundTradeoffChart
+          variants={sc.ready}
+          deltaStats={variantDeltaStats}
+          {pinA}
+          {pinB}
+          {galleryViewMode}
+          isPaginated={pageCount > 1}
+          onpin={(slot, id) => pinVideo(slot, id)}
+          onMeasureDelta={() => { galleryViewMode = "delta_heatmap"; }}
+        />
+
         <!-- Per-variant comparison bar chart -->
         <div class="pg-savings-chart">
           <div class="pg-chart-row is-orig">
@@ -2624,10 +2637,6 @@
 </div>
 
 <style>
-  .pg-quality-bands { display:flex; flex-wrap:wrap; gap:4px; }
-  .pg-quality-bands button { display:inline-flex; align-items:center; gap:4px; }
-  .pg-quality-bands button[aria-pressed="true"] { color:var(--text); border-color:var(--accent); }
-
   .pg-cta-group .btn:disabled {
     color: var(--muted);
     background: var(--surface);
@@ -3092,7 +3101,7 @@
     font-weight: 600;
   }
   .pg-mode-control { display: flex; align-items: center; gap: 8px; min-width: 0; }
-  .pg-mode-control .pg-input, .pg-mode-control .pg-select { flex: 1; min-width: 0; }
+  .pg-mode-control .pg-input { flex: 1; min-width: 0; }
   .pg-codec-pills { display: flex; align-items: center; gap: 6px; }
   .pg-axis-hint { font-size: 11px; }
   .pg-axis-value-count { font-size: 10.5px; white-space: nowrap; flex-shrink: 0; }
@@ -3118,7 +3127,7 @@
   .pg-crf-cell.active {
     border-color: var(--accent-solid, #3b82f6);
     background: var(--accent-solid, #3b82f6);
-    color: #fff;
+    color: var(--accent-solid-text, var(--accent-fg, #fff));
     font-weight: 700;
   }
   .pg-crf-markers {
@@ -3298,16 +3307,18 @@
     height: 19px;
     border-radius: 5px;
     font-size: 11px;
-    font-weight: 700;
-    color: #fff;
+    font-weight: 600;
+    color: var(--media-overlay-fg);
   }
 
   .pg-pin-tag.is-a {
-    background: #2563eb;
+    background: var(--compare-a);
+    color: var(--compare-a-fg);
   }
 
   .pg-pin-tag.is-b {
-    background: #d97706;
+    background: var(--compare-b);
+    color: var(--compare-b-fg);
   }
 
   .pg-pin-tag.is-delta {
@@ -3352,7 +3363,7 @@
     width: 100%;
     max-height: 420px;
     aspect-ratio: 16 / 9;
-    background: #000;
+    background: var(--media-stage);
     border-radius: 8px;
     overflow: hidden;
     cursor: ew-resize;
@@ -3374,7 +3385,7 @@
     top: 0;
     bottom: 0;
     width: 2px;
-    background: #fff;
+    background: var(--media-overlay-fg);
     box-shadow: 0 0 8px rgba(0, 0, 0, 0.7);
     transform: translateX(-50%);
     pointer-events: none;
@@ -3389,13 +3400,13 @@
     height: 28px;
     border-radius: 50%;
     background: rgba(15, 23, 42, 0.85);
-    color: #fff;
-    border: 1.5px solid #fff;
+    color: var(--media-overlay-fg);
+    border: 1.5px solid var(--media-overlay-fg);
     display: flex;
     align-items: center;
     justify-content: center;
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
   }
 
   .pg-wipe-badge {
@@ -3404,7 +3415,7 @@
     padding: 3px 8px;
     border-radius: 6px;
     background: rgba(0, 0, 0, 0.68);
-    color: #fff;
+    color: var(--media-overlay-fg);
     font-size: 11px;
     font-weight: 600;
     pointer-events: none;
@@ -3417,7 +3428,7 @@
     position: relative;
     display: flex;
     justify-content: center;
-    background: #000;
+    background: var(--media-stage);
     border-radius: 8px;
     overflow: hidden;
   }
@@ -3562,7 +3573,8 @@
   }
 
   .pg-savings-marker.is-cur .pg-marker-tag {
-    background: #2563eb;
+    background: var(--compare-a);
+    color: var(--compare-a-fg);
   }
 
   .pg-savings-track-labels {
@@ -3607,8 +3619,8 @@
   }
 
   .pg-chart-row.is-cur {
-    border-color: color-mix(in srgb, #3b82f6 45%, transparent);
-    background: color-mix(in srgb, #3b82f6 7%, transparent);
+    border-color: color-mix(in srgb, var(--compare-a) 45%, transparent);
+    background: color-mix(in srgb, var(--compare-a) 8%, transparent);
   }
 
   .pg-chart-label {
@@ -3645,13 +3657,13 @@
   }
 
   .pg-chart-bar.is-cur {
-    background: color-mix(in srgb, #3b82f6 38%, transparent);
-    border-right: 2px solid #2563eb;
+    background: color-mix(in srgb, var(--compare-a) 38%, transparent);
+    border-right: 2px solid var(--compare-a);
   }
 
   .pg-chart-bar.is-larger {
-    background: color-mix(in srgb, #ef4444 35%, transparent);
-    border-right: 2px solid #ef4444;
+    background: color-mix(in srgb, var(--danger) 32%, transparent);
+    border-right: 2px solid var(--danger);
   }
 
   .pg-chart-min-guide {
@@ -3675,18 +3687,18 @@
     padding: 0 5px;
     border-radius: 4px;
     font-size: 9.5px;
-    font-weight: 700;
+    font-weight: 600;
     line-height: 1.5;
   }
 
   .pg-mini-tag.is-min {
-    background: color-mix(in srgb, #10b981 18%, transparent);
-    color: #059669;
+    background: color-mix(in srgb, var(--ok) 18%, transparent);
+    color: var(--ok);
   }
 
   .pg-mini-tag.is-cur {
-    background: color-mix(in srgb, #3b82f6 18%, transparent);
-    color: #2563eb;
+    background: color-mix(in srgb, var(--compare-a) 18%, transparent);
+    color: var(--compare-a);
   }
 
   .pg-gallery-grid {
@@ -3753,11 +3765,11 @@
   }
 
   .pg-tile.is-pin-a {
-    border-color: #2563eb;
+    border-color: var(--compare-a);
   }
 
   .pg-tile.is-pin-b {
-    border-color: #d97706;
+    border-color: var(--compare-b);
   }
 
   .pg-tile-head {
@@ -3794,15 +3806,15 @@
   }
 
   .pg-pin-btn.active-a {
-    background: #2563eb;
-    border-color: #2563eb;
-    color: #fff;
+    background: var(--compare-a);
+    border-color: var(--compare-a);
+    color: var(--compare-a-fg);
   }
 
   .pg-pin-btn.active-b {
-    background: #d97706;
-    border-color: #d97706;
-    color: #fff;
+    background: var(--compare-b);
+    border-color: var(--compare-b);
+    color: var(--compare-b-fg);
   }
 
   .pg-tile-media {
@@ -3811,7 +3823,7 @@
     aspect-ratio: 16 / 9;
     border-radius: 7px;
     overflow: hidden;
-    background: #000;
+    background: var(--media-stage);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -4018,9 +4030,9 @@
     border-radius: 5px;
     border: 1.5px solid rgba(255, 255, 255, 0.85);
     background: rgba(15, 23, 42, 0.65);
-    color: #fff;
+    color: var(--media-overlay-fg);
     font-size: 12px;
-    font-weight: 700;
+    font-weight: 600;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -4029,6 +4041,7 @@
   .pg-picker-check.checked {
     background: var(--accent-solid, #3b82f6);
     border-color: var(--accent-solid, #3b82f6);
+    color: var(--accent-solid-text, var(--accent-fg, #fff));
   }
 
   .pg-picker-in-badge {
@@ -4038,7 +4051,7 @@
     padding: 2px 6px;
     border-radius: 4px;
     background: rgba(16, 185, 129, 0.88);
-    color: #fff;
+    color: var(--media-overlay-fg);
     font-size: 10px;
     font-weight: 600;
   }

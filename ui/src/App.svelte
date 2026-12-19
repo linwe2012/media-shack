@@ -1259,19 +1259,6 @@
     <!-- VIEW: SETTINGS, UPDATES, OCR REVIEW & BACKUP                       -->
     <!-- ================================================================== -->
     <div id="view-settings" class="nav-view hidden">
-      <section class="action-bar settings-action-bar" aria-label="Settings Header">
-        <div class="action-bar-left">
-          <strong style="font-size:13.5px;">Settings</strong>
-          <span class="muted" style="font-size:12px;">Appearance, backdrop, updates, local tools, and privacy</span>
-        </div>
-        <div class="action-bar-right">
-          <button
-            type="button"
-            class="btn btn-sm btn-secondary"
-            onclick={() => emitAppEvent('ms-settings-back')}
-          >← Back to Resource Tabs</button>
-        </div>
-      </section>
       <div class="settings-scroll-body">
         <div id="settings-workspace" class="panel-workspace settings-workspace-inner"></div>
       </div>
