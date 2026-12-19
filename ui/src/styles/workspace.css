@@ -1445,23 +1445,6 @@
 
 .tab-item.chrome-tab-inactive:hover {
   background: color-mix(in srgb, var(--surface) 40%, var(--tab-strip-bg));
-  color: color-mix(in srgb, var(--text) 78%, transparent);
-}
-
-/* Queue tabs use the normal desktop arrow, including their nested controls.
-   The separate Settings tab and the workspace mode switcher keep their own styles. */
-.chrome-tab[data-tab-qid],
-.chrome-tab[data-tab-qid] > button {
-  cursor: default;
-}
-
-/* Only the selected tab joins the content surface along its bottom edge. */
-.chrome-tab-inactive[data-tab-qid] {
-  border-radius: 12px;
-}
-
-.chrome-tab-inactive[data-tab-qid]:hover {
-  background: color-mix(in srgb, var(--text) 8%, transparent);
   color: var(--text);
 }
 
@@ -1625,7 +1608,7 @@
 }
 
 .tab-item.chrome-tab:hover .tab-close,
-.chrome-tab[data-tab-qid] .tab-close:focus-visible {
+.tab-item.chrome-tab .tab-close:focus-visible {
   opacity: 0.9;
 }
 
@@ -1636,7 +1619,7 @@
 }
 
 .btn.btn-tab-add {
-  cursor: default;
+  cursor: pointer;
   width: 28px;
   height: 28px;
   padding: 0;

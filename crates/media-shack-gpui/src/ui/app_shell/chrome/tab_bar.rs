@@ -147,10 +147,15 @@ impl MediaShackApp {
                             .children((0..queues.len()).map(|idx| {
                                 let tab = &queues[idx];
                                 let is_active = tab.id == active_qid && !self.settings.settings_open;
+                                let has_next_tab =
+                                    (idx + 1 < queues.len()) || self.settings.settings_tab_mounted;
                                 let next_is_active = queues
                                     .get(idx + 1)
                                     .map(|next| next.id == active_qid && !self.settings.settings_open)
-                                    .unwrap_or(false);
+                                    .unwrap_or(
+                                        self.settings.settings_tab_mounted
+                                            && self.settings.settings_open,
+                                    );
                                 let count =
                                     summaries.get(&tab.id).map(|s| s.total_count).unwrap_or(0);
                                 let qid_select = tab.id.clone();
@@ -236,7 +241,7 @@ impl MediaShackApp {
                                             .px(px(12.0))
                                             .rounded_t(px(10.0))
                                             .whitespace_nowrap()
-                                            .cursor_default()
+                                            .cursor_pointer()
                                             .bg(if is_active {
                                                 Palette::active_tab_bg()
                                             } else {
@@ -254,8 +259,8 @@ impl MediaShackApp {
                                                 Palette::muted()
                                             })
                                             .when(!is_active, |el| {
-                                                el.rounded(px(12.0)).hover(|s| {
-                                                    s.bg(Rgba { a: 0.08, ..Palette::text() })
+                                                el.hover(|s| {
+                                                    s.bg(Palette::tab_hover())
                                                         .text_color(Palette::text())
                                                 })
                                             })
@@ -324,9 +329,13 @@ impl MediaShackApp {
                                                             tab.id
                                                         )))
                                                         .debug_selector(|| format!("close-{}", tab.id))
-                                                        .p(px(2.0))
-                                                        .rounded_full()
-                                                        .cursor_default()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .w(px(16.0))
+                                                        .h(px(16.0))
+                                                        .rounded(px(4.0))
+                                                        .cursor_pointer()
                                                         .hover(|s| {
                                                             s.bg(Palette::surface_elevated())
                                                         })
@@ -372,7 +381,7 @@ impl MediaShackApp {
                                                 )
                                             }),
                                     )
-                                    .when(!is_active && !next_is_active, |el| {
+                                    .when(has_next_tab && !is_active && !next_is_active, |el| {
                                         el.child(
                                             div()
                                                 .flex_shrink_0()
@@ -519,8 +528,8 @@ impl MediaShackApp {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .cursor_default()
-                            .hover(|s| s.bg(Rgba { a: 0.15, ..Palette::text() }))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Palette::tab_hover()))
                             .tooltip(shell_tooltip("New independent resource tab"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, window, cx| {
