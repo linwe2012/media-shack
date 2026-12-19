@@ -474,7 +474,6 @@ impl MediaShackApp {
                     j.status,
                     JobStatus::Failed
                         | JobStatus::Interrupted
-                        | JobStatus::Canceled
                         | JobStatus::NeedsAttention
                 ) && !is_publish_recoverable(j)
             })
@@ -532,7 +531,6 @@ impl MediaShackApp {
                     j.status,
                     JobStatus::Failed
                         | JobStatus::Interrupted
-                        | JobStatus::Canceled
                         | JobStatus::NeedsAttention
                 ) && !is_publish_recoverable(j)
             })

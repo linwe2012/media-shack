@@ -910,7 +910,7 @@ export function createEncodeController(ctx: AppContext) {
     if (ef.status === "ready" && !["queued", "ready"].includes(j.status)) return false;
     if (ef.status === "completed" && j.status !== "completed") return false;
     if (ef.status === "needs_attention" && j.status !== "needs_attention") return false;
-    if (ef.status === "failed" && !["failed", "interrupted", "canceled"].includes(j.status)) return false;
+    if (ef.status === "failed" && !["failed", "interrupted"].includes(j.status)) return false;
 
     return true;
   }
@@ -1199,7 +1199,7 @@ export function createEncodeController(ctx: AppContext) {
       ["ready", "In Queue", allJobs.filter((j) => ["queued", "ready"].includes(j.status)).length],
       ["completed", "Completed", allJobs.filter((j) => j.status === "completed").length],
       ["needs_attention", "Needs Attention", allJobs.filter((j) => j.status === "needs_attention").length],
-      ["failed", "Failed / Interrupted", allJobs.filter((j) => ["failed", "interrupted", "canceled"].includes(j.status)).length],
+      ["failed", "Failed / Interrupted", allJobs.filter((j) => ["failed", "interrupted"].includes(j.status)).length],
     ] as [string, string, number][])
       .filter(([val, , cnt]) => val === "all" || cnt > 0 || ef.status === val)
       .map(([value, label, count]) => ({ value, label, count, active: ef.status === value }));
@@ -2061,7 +2061,7 @@ export function createEncodeController(ctx: AppContext) {
       skip.classList.toggle("hidden", !incomplete && !modern.length);
       skip.textContent = incomplete ? "Remove HEVC/AV1" : `Remove ${modern.length} HEVC/AV1`;
     }
-    const retryable = jobs.some((j) => ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status) && j.status_reason !== "Not selected");
+    const retryable = jobs.some((j) => ["failed", "interrupted", "needs_attention"].includes(j.status) && j.status_reason !== "Not selected");
     const finished = jobs.some((j) => ["completed", "below_savings_target", "canceled"].includes(j.status) && j.status_reason !== "Not selected");
     ctx.$("btn-retry-failed")?.classList.toggle("hidden", !incomplete && !retryable);
     ctx.$("btn-clear-completed")?.classList.toggle("hidden", !incomplete && !finished);
@@ -2369,11 +2369,11 @@ export function createEncodeController(ctx: AppContext) {
         Boolean(job.staged_path)
       );
       if (job.status === "encoding" || (job.status === "completed" && canOpenDelta) || (["canceled", "interrupted", "failed"].includes(job.status) && canOpenDelta)) {
-        actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-secondary" });
+        actions.push({ id: "live", label: "Delta", title: "Open Delta Window (Original, Encoded & Delta)", className: "btn btn-sm btn-row-ghost" });
       }
       if (job.status === "completed") {
         if (job.destination_path) {
-          actions.push({ id: "show", label: "Show", title: isReplaced && job.destination_path === job.source_path ? "Show replaced file in file manager" : "Show output in file manager", className: "btn btn-sm btn-secondary" });
+          actions.push({ id: "show", label: "Show", title: isReplaced && job.destination_path === job.source_path ? "Show replaced file in file manager" : "Show output in file manager", className: "btn btn-sm btn-row-soft" });
         }
         const canReplaceOrig = job.cleanup_outcome !== "trashed" && Boolean(job.destination_path) && job.destination_path !== job.source_path;
         if (canReplaceOrig) {
@@ -2416,8 +2416,8 @@ export function createEncodeController(ctx: AppContext) {
         }
       }
       if (["failed", "interrupted", "needs_attention"].includes(job.status) || (job.status === "canceled" && job.status_reason !== "Not selected")) {
-        if (isPublishRecoverableJob(job)) actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-secondary" });
-        else actions.push({ id: "retry", label: "Retry", title: "Retry", className: "btn btn-sm btn-secondary" });
+        if (isPublishRecoverableJob(job)) actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-row-soft" });
+        else actions.push({ id: "retry", label: "Retry", title: "Retry", className: "btn btn-sm btn-row-soft" });
       }
       if (job.status !== "listed") {
         overflowActions.push({ id: "requeue", label: "Add to Queue with current setup", title: "Add another queue job for this file using current Queue Setup", className: "btn btn-sm btn-secondary" });
@@ -2434,7 +2434,7 @@ export function createEncodeController(ctx: AppContext) {
         }
       }
       if (!["probing", "encoding", "verifying", "publishing"].includes(job.status)) {
-        actions.push({ id: "remove", label: "×", title: "Remove from file list (keeps file on disk)", className: "btn btn-ghost btn-sm row-remove-x" });
+        actions.push({ id: "remove", label: "×", title: "Remove from file list (keeps file on disk)", className: "btn btn-stop-quiet btn-sm row-remove-x" });
       }
 
       const error: EncodeQueueRow["error"] = null;

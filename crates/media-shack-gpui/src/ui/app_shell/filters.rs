@@ -611,10 +611,7 @@ impl MediaShackApp {
                 st_done += 1;
             } else if j.status == JobStatus::NeedsAttention {
                 st_attn += 1;
-            } else if matches!(
-                j.status,
-                JobStatus::Failed | JobStatus::Interrupted | JobStatus::Canceled
-            ) {
+            } else if matches!(j.status, JobStatus::Failed | JobStatus::Interrupted) {
                 st_fail += 1;
             }
             if self.selected_ids.contains(&j.id) {
@@ -692,10 +689,7 @@ impl MediaShackApp {
                     "ready" => matches!(j.status, JobStatus::Ready | JobStatus::Queued),
                     "completed" => j.status == JobStatus::Completed,
                     "needs_attention" => j.status == JobStatus::NeedsAttention,
-                    "failed" => matches!(
-                        j.status,
-                        JobStatus::Failed | JobStatus::Interrupted | JobStatus::Canceled
-                    ),
+                    "failed" => matches!(j.status, JobStatus::Failed | JobStatus::Interrupted),
                     _ => true,
                 };
                 if !status_ok {

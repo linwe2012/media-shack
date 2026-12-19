@@ -2493,7 +2493,6 @@ impl MediaShackApp {
                                                         JobStatus::Failed
                                                             | JobStatus::Interrupted
                                                             | JobStatus::NeedsAttention
-                                                            | JobStatus::Canceled
                                                     )
                                                 })
                                                 .map(|j| j.id.clone())

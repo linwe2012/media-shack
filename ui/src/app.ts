@@ -3388,7 +3388,7 @@ export function startApp() {
       const ids = all.filter((j) => {
         if (action === "modern") return !isQueuedJob(j) && j.status === "listed" && isModernCodec(jobVideoInfo(j).codec);
         if (j.status_reason === "Not selected") return false;
-        return action === "retry" ? ["failed", "canceled", "interrupted", "needs_attention"].includes(j.status)
+        return action === "retry" ? ["failed", "interrupted", "needs_attention"].includes(j.status)
           : ["completed", "below_savings_target", "canceled"].includes(j.status);
       }).map((j) => j.id);
       if (!ids.length) {

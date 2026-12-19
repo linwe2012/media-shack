@@ -1341,13 +1341,13 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
         overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost", danger: true });
       } else {
         if (job.status === "below_savings_target") {
-          actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup", className: "btn btn-sm btn-secondary" });
+          actions.push({ id: "requeue", label: "Re-queue", title: "Re-queue with current setup", className: "btn btn-sm btn-row-soft" });
         }
         if (isPublishRecoverableJob(job)) {
           if (job.staged_path || job.error_stage === "confirm_replace") overflowActions.push({ id: "compare", label: "Compare Staged", title: "Compare staged output", className: "btn btn-sm btn-secondary" });
           actions.push({ id: "resolve", label: "Resolve…", title: "Resolve staged output", className: "btn btn-sm btn-warn" });
         } else if (["failed", "interrupted", "canceled", "needs_attention"].includes(job.status)) {
-          actions.push({ id: "retry", label: "Retry", title: "Re-run this job", className: "btn btn-sm btn-secondary" });
+          actions.push({ id: "retry", label: "Retry", title: "Re-run this job", className: "btn btn-sm btn-row-soft" });
         }
         if (!isBusy && jobHasDeletableOutput(job)) {
           overflowActions.push({ id: "delete-output", label: "Delete Partial Output…", title: "Move preserved partial/staged output to Trash or delete it permanently", className: "btn btn-sm btn-danger-outline", danger: true });
@@ -1357,7 +1357,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
           if (actions.length >= 2) {
             overflowActions.push({ id: "remove", label: "Remove from Queue", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost", danger: true });
           } else {
-            actions.push({ id: "remove", label: "Remove", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-ghost" });
+            actions.push({ id: "remove", label: "Remove", title: "Remove from Queue (keeps file in Video List)", className: "btn btn-sm btn-stop-quiet" });
           }
         }
       }
@@ -1560,7 +1560,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
       checks.has(j.id)
     );
     const checkedRetryable = checkedRemovable.filter((j) =>
-      ["failed", "interrupted", "canceled", "needs_attention"].includes(j.status) && !isPublishRecoverableJob(j)
+      ["failed", "interrupted", "needs_attention"].includes(j.status) && !isPublishRecoverableJob(j)
     );
     const checkedRequeueable = checkedRemovable.filter((j) =>
       ["completed", "below_savings_target", "failed", "interrupted", "canceled", "needs_attention"].includes(j.status)
@@ -1568,7 +1568,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
     const allChecked = removableVisible.length > 0 && removableVisible.every((j) => checks.has(j.id));
     const someChecked = removableVisible.some((j) => checks.has(j.id)) && !allChecked;
 
-    const retryableIds = allQueued.filter((j) => ["failed", "interrupted", "canceled", "needs_attention"].includes(j.status) && !isPublishRecoverableJob(j)).map((j) => j.id);
+    const retryableIds = allQueued.filter((j) => ["failed", "interrupted", "needs_attention"].includes(j.status) && !isPublishRecoverableJob(j)).map((j) => j.id);
     const allRecoverable = allQueued.filter(isPublishRecoverableJob);
     const checkedRecoverable = checkedRemovable.filter(isPublishRecoverableJob);
     const checkedErrKeys = new Set(checkedRemovable.filter((j) => j.error_message).map(errorGroupKey));
@@ -2482,7 +2482,7 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             if (nextWaiting.every((wid, i) => wid === waiting[i])) return;
             let cursor = 0;
             const nextOrdered = ids.map((jid) => (waitingSet.has(jid) ? nextWaiting[cursor++] : jid));
-            await ctx.invoke("reorder_jobs", { queueId: job.queue_id, orderedJobIds: nextOrdered });
+            await ctx.invoke("reorder_jobs", { queueId: job.queue_id, orderedJobIds: nextOrdered }).catch((error) => showToast(String(error), "warn"));
           }
         },
         onMounted: (ctrl) => {
