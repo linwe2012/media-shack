@@ -674,7 +674,7 @@ impl MediaShackApp {
         let palette_view =
             cx.new(|cx| crate::ui::palette::CommandPaletteView::new(app_weak.clone(), window, cx));
         let settings_view =
-            cx.new(|_| self::settings_view::SettingsView::new(app_weak.clone()));
+            cx.new(|cx| self::settings_view::SettingsView::new(app_weak.clone(), window, cx));
         let rename_tab_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tab name"));
         let rename_video_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("New filename"));

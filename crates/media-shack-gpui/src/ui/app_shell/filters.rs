@@ -73,6 +73,22 @@ pub(in crate::ui) fn dedupe_video_list_row_indices(rows: &[crate::db::JobRowSumm
     unique_row_indices
 }
 
+pub(in crate::ui) fn explore_codec_bucket_name(j: &crate::db::JobRowSummary) -> &'static str {
+    if j.needs_probe || j.video_codec.is_empty() {
+        return "Unprobed";
+    }
+    match j.video_codec.to_ascii_uppercase().as_str() {
+        "H264" | "AVC1" => "H.264",
+        "HEVC" | "H265" => "HEVC",
+        "AV1" => "AV1",
+        "PRORES" => "ProRes",
+        "VP9" => "VP9",
+        "MPEG2VIDEO" | "MPEG4" | "MSMPEG4V3" | "WMV1" | "WMV2" | "WMV3" | "VC1"
+        | "MPEG1VIDEO" | "DIVX" | "XVID" | "FLV1" | "THEORA" => "Legacy",
+        _ => "Other",
+    }
+}
+
 pub(in crate::ui) fn prune_selection_to_visible(
     selected_ids: &mut HashSet<String>,
     anchor: &mut Option<String>,
@@ -658,6 +674,30 @@ impl MediaShackApp {
                 if !exp_ok {
                     continue;
                 }
+                let smart_ok = match self.filter.explore_smart_filter {
+                    super::state::ExploreSmartFilter::None => true,
+                    super::state::ExploreSmartFilter::Legacy => {
+                        matches!(explore_codec_bucket_name(j), "H.264" | "ProRes" | "Legacy")
+                    }
+                    super::state::ExploreSmartFilter::Uhd => j.video_height.unwrap_or(0) >= 2160,
+                    super::state::ExploreSmartFilter::HighBitrate => {
+                        j.bitrate_mbps().unwrap_or(0.0) >= 15.0
+                    }
+                    super::state::ExploreSmartFilter::Large => {
+                        j.effective_bytes() >= 1_073_741_824
+                    }
+                    super::state::ExploreSmartFilter::Unprobed => {
+                        j.needs_probe || j.video_codec.is_empty()
+                    }
+                };
+                if !smart_ok {
+                    continue;
+                }
+                if let Some(ref target_bucket) = self.filter.explore_codec_bucket {
+                    if explore_codec_bucket_name(j) != target_bucket.as_str() {
+                        continue;
+                    }
+                }
             } else {
                 let codec_ok = if !self.filter.selected_codecs.is_empty() {
                     let canon = match c {
@@ -1004,6 +1044,16 @@ impl MediaShackApp {
                         .palette_view
                         .update(cx, |v, cx| v.move_selection(-1, queue_view_active, cx));
                 }
+                "home" => {
+                    self.palette
+                        .palette_view
+                        .update(cx, |v, cx| v.move_selection(isize::MIN, queue_view_active, cx));
+                }
+                "end" => {
+                    self.palette
+                        .palette_view
+                        .update(cx, |v, cx| v.move_selection(isize::MAX, queue_view_active, cx));
+                }
                 "enter" => {
                     let action = self
                         .palette
@@ -1187,6 +1237,23 @@ impl MediaShackApp {
                         cx.notify();
                     }
                 }
+                "/" if self.settings.settings_open
+                    && !ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt =>
+                {
+                    self.settings
+                        .settings_view
+                        .update(cx, |v, cx| v.focus_search(window, cx));
+                    cx.stop_propagation();
+                }
+                "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+                    if self.settings.settings_open =>
+                {
+                    self.settings
+                        .settings_view
+                        .update(cx, |v, _| v.clear_scroll_pin());
+                }
                 "up" | "down"
                     if !self.settings.settings_open && !self.filter.cached_filtered_indices.is_empty() =>
                 {
@@ -1356,6 +1423,8 @@ impl MediaShackApp {
         self.filter.text_rule_errors.clear();
         self.filter.text_include_match = TextIncludeMatch::All;
         self.filter.active_filter_input = None;
+        self.filter.explore_smart_filter = super::state::ExploreSmartFilter::None;
+        self.filter.explore_codec_bucket = None;
         self.persist_ui_filters();
     }
 

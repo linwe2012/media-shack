@@ -10,6 +10,15 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::Arc;
 
+const CATEGORY_ORDER: &[&str] = &[
+    "Workspace",
+    "View",
+    "Media",
+    "Tools",
+    "Appearance",
+    "Developer",
+];
+
 #[derive(Clone)]
 pub struct PaletteAction {
     pub id: &'static str,
@@ -34,46 +43,14 @@ fn apply_theme_mode(
     cx.notify();
 }
 
-pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
-    let mut items = vec![
-        PaletteAction {
-            id: "theme-high-contrast",
-            label: "Theme: High Contrast".to_string(),
-            category: "Appearance",
-            keywords: "color scheme accessibility dark black white",
-            shortcut: "",
-            run: |app, w, cx| apply_theme_mode("high-contrast", app, w, cx),
-        },
-        PaletteAction {
-            id: "theme-dark",
-            label: "Theme: Dark".to_string(),
-            category: "Appearance",
-            keywords: "color scheme night mode",
-            shortcut: "",
-            run: |app, w, cx| apply_theme_mode("dark", app, w, cx),
-        },
-        PaletteAction {
-            id: "theme-light",
-            label: "Theme: Light".to_string(),
-            category: "Appearance",
-            keywords: "color scheme day mode",
-            shortcut: "",
-            run: |app, w, cx| apply_theme_mode("light", app, w, cx),
-        },
-        PaletteAction {
-            id: "theme-auto",
-            label: "Theme: Auto (System)".to_string(),
-            category: "Appearance",
-            keywords: "color scheme os default",
-            shortcut: "",
-            run: |app, w, cx| apply_theme_mode("auto", app, w, cx),
-        },
+fn all_palette_actions() -> Vec<PaletteAction> {
+    vec![
         PaletteAction {
             id: "new-tab",
             label: "New Resource Tab".to_string(),
             category: "Workspace",
             keywords: "queue tab create add",
-            shortcut: "",
+            shortcut: "⌘T",
             run: |app, _w, cx| {
                 app.persist_selected_ids();
                 app.settings.settings_open = false;
@@ -99,7 +76,7 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
             label: "Open Settings".to_string(),
             category: "Workspace",
             keywords: "preferences theme updates ffmpeg privacy",
-            shortcut: "",
+            shortcut: "⌘,",
             run: |app, _w, cx| {
                 app.open_settings_and_refresh_review(cx);
                 app.library_view_active = false;
@@ -181,30 +158,6 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
             },
         },
         PaletteAction {
-            id: "add-files",
-            label: "Add Files…".to_string(),
-            category: "Media",
-            keywords: "import open videos",
-            shortcut: "",
-            run: |app, _w, cx| {
-                app.settings.settings_open = false;
-                app.library_view_active = false;
-                app.trigger_add_files(cx);
-            },
-        },
-        PaletteAction {
-            id: "add-folder",
-            label: "Add Folder…".to_string(),
-            category: "Media",
-            keywords: "import directory scan",
-            shortcut: "",
-            run: |app, _w, cx| {
-                app.settings.settings_open = false;
-                app.library_view_active = false;
-                app.trigger_add_folder(cx);
-            },
-        },
-        PaletteAction {
             id: "toggle-filters",
             label: "Toggle Filters & Smart Selection Rules".to_string(),
             category: "View",
@@ -274,6 +227,30 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
                 app.persist_selected_ids();
                 app.rebuild_filtered_cache();
                 cx.notify();
+            },
+        },
+        PaletteAction {
+            id: "add-files",
+            label: "Add Files…".to_string(),
+            category: "Media",
+            keywords: "import open videos",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.trigger_add_files(cx);
+            },
+        },
+        PaletteAction {
+            id: "add-folder",
+            label: "Add Folder…".to_string(),
+            category: "Media",
+            keywords: "import directory scan",
+            shortcut: "",
+            run: |app, _w, cx| {
+                app.settings.settings_open = false;
+                app.library_view_active = false;
+                app.trigger_add_folder(cx);
             },
         },
         PaletteAction {
@@ -371,22 +348,235 @@ pub(super) fn build_palette_actions(query: &str) -> Vec<PaletteAction> {
                 app.trigger_update_check(cx);
             },
         },
-    ];
+        PaletteAction {
+            id: "theme-dark",
+            label: "Theme: Dark".to_string(),
+            category: "Appearance",
+            keywords: "color scheme night mode",
+            shortcut: "",
+            run: |app, w, cx| apply_theme_mode("dark", app, w, cx),
+        },
+        PaletteAction {
+            id: "theme-light",
+            label: "Theme: Light".to_string(),
+            category: "Appearance",
+            keywords: "color scheme day mode",
+            shortcut: "",
+            run: |app, w, cx| apply_theme_mode("light", app, w, cx),
+        },
+        PaletteAction {
+            id: "theme-high-contrast",
+            label: "Theme: High Contrast".to_string(),
+            category: "Appearance",
+            keywords: "color scheme accessibility dark black white",
+            shortcut: "",
+            run: |app, w, cx| apply_theme_mode("high-contrast", app, w, cx),
+        },
+        PaletteAction {
+            id: "theme-auto",
+            label: "Theme: Auto (System)".to_string(),
+            category: "Appearance",
+            keywords: "color scheme os default",
+            shortcut: "",
+            run: |app, w, cx| apply_theme_mode("auto", app, w, cx),
+        },
+    ]
+}
 
+fn score_action(act: &PaletteAction, tokens: &[&str], recent_rank: Option<usize>) -> Option<i32> {
+    let label_lc = act.label.to_ascii_lowercase();
+    let cat_lc = act.category.to_ascii_lowercase();
+    let kw_lc = act.keywords.to_ascii_lowercase();
+    let mut score = 0i32;
+    for tok in tokens {
+        if let Some(pos) = label_lc.find(tok) {
+            if pos == 0 {
+                score += 120;
+            } else if label_lc[..pos]
+                .chars()
+                .last()
+                .is_some_and(|c| !c.is_alphanumeric())
+            {
+                score += 90;
+            } else {
+                score += 65;
+            }
+        } else if cat_lc.contains(tok) {
+            score += 40;
+        } else if kw_lc.contains(tok) {
+            score += 25;
+        } else {
+            return None;
+        }
+    }
+    if let Some(r) = recent_rank {
+        score += (12 - (r as i32 * 2)).max(0);
+    }
+    Some(score)
+}
+
+#[derive(Clone)]
+struct PaletteSection {
+    title: &'static str,
+    is_recent: bool,
+    items: Vec<(usize, PaletteAction)>,
+}
+
+fn build_sections(
+    query: &str,
+    recent_ids: &[&'static str],
+) -> (Vec<PaletteAction>, Vec<PaletteSection>) {
+    let all = all_palette_actions();
     let q = query.trim().to_ascii_lowercase();
     if !q.is_empty() {
         let tokens: Vec<&str> = q.split_whitespace().collect();
-        items.retain(|it| {
-            let hay = format!(
-                "{} {} {}",
-                it.label.to_ascii_lowercase(),
-                it.category.to_ascii_lowercase(),
-                it.keywords
-            );
-            tokens.iter().all(|t| hay.contains(t))
+        let mut scored: Vec<(i32, usize, PaletteAction)> = all
+            .into_iter()
+            .enumerate()
+            .filter_map(|(orig_i, act)| {
+                let rec = recent_ids.iter().position(|id| *id == act.id);
+                let s = score_action(&act, &tokens, rec)?;
+                Some((s, orig_i, act))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let flat: Vec<PaletteAction> = scored.into_iter().map(|(_, _, a)| a).collect();
+        let items: Vec<(usize, PaletteAction)> = flat.iter().cloned().enumerate().collect();
+        let sections = if items.is_empty() {
+            Vec::new()
+        } else {
+            vec![PaletteSection {
+                title: "Results",
+                is_recent: false,
+                items,
+            }]
+        };
+        return (flat, sections);
+    }
+
+    let mut flat: Vec<PaletteAction> = Vec::new();
+    let mut sections: Vec<PaletteSection> = Vec::new();
+    let mut recent_items: Vec<(usize, PaletteAction)> = Vec::new();
+    for rid in recent_ids.iter().take(4) {
+        if let Some(act) = all.iter().find(|a| a.id == *rid) {
+            let idx = flat.len();
+            flat.push(act.clone());
+            recent_items.push((idx, act.clone()));
+        }
+    }
+    if !recent_items.is_empty() {
+        sections.push(PaletteSection {
+            title: "Recent",
+            is_recent: true,
+            items: recent_items,
         });
     }
-    items
+
+    for &cat in CATEGORY_ORDER {
+        let mut cat_items: Vec<(usize, PaletteAction)> = Vec::new();
+        for act in all.iter().filter(|a| a.category == cat) {
+            let idx = flat.len();
+            flat.push(act.clone());
+            cat_items.push((idx, act.clone()));
+        }
+        if !cat_items.is_empty() {
+            sections.push(PaletteSection {
+                title: cat,
+                is_recent: false,
+                items: cat_items,
+            });
+        }
+    }
+
+    (flat, sections)
+}
+
+fn render_highlighted_label(label: &str, query: &str, active: bool) -> AnyElement {
+    let tokens: Vec<String> = query
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if tokens.is_empty() {
+        return div()
+            .text_xs()
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                Palette::accent_text()
+            } else {
+                Palette::text()
+            })
+            .child(label.to_string())
+            .into_any_element();
+    }
+
+    let lc = label.to_ascii_lowercase();
+    let mut best_span: Option<(usize, usize)> = None;
+    for tok in &tokens {
+        if let Some(start) = lc.find(tok.as_str()) {
+            let end = start + tok.len();
+            if best_span.is_none_or(|(bs, _)| start < bs) {
+                best_span = Some((start, end));
+            }
+        }
+    }
+
+    let Some((start, end)) = best_span.filter(|(s, e)| {
+        *e <= label.len() && label.is_char_boundary(*s) && label.is_char_boundary(*e)
+    }) else {
+        return div()
+            .text_xs()
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            })
+            .text_color(if active {
+                Palette::accent_text()
+            } else {
+                Palette::text()
+            })
+            .child(label.to_string())
+            .into_any_element();
+    };
+
+    let prefix = label[..start].to_string();
+    let matched = label[start..end].to_string();
+    let suffix = label[end..].to_string();
+    let base_color = if active {
+        Palette::accent_text()
+    } else {
+        Palette::text()
+    };
+
+    div()
+        .flex()
+        .items_center()
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(base_color)
+        .when(!prefix.is_empty(), |d| d.child(prefix))
+        .child(
+            div()
+                .rounded(px(3.0))
+                .px(px(1.5))
+                .bg(Palette::accent_soft())
+                .font_weight(FontWeight::BOLD)
+                .text_color(Palette::accent_text())
+                .child(matched),
+        )
+        .when(!suffix.is_empty(), |d| d.child(suffix))
+        .into_any_element()
 }
 
 /// Independent GPUI view entity for the Command Palette modal so typing and arrow-key
@@ -396,6 +586,7 @@ pub struct CommandPaletteView {
     input: Entity<InputState>,
     query: String,
     selected_idx: usize,
+    recent_ids: Vec<&'static str>,
     _input_sub: Subscription,
 }
 
@@ -427,6 +618,7 @@ impl CommandPaletteView {
             input,
             query: String::new(),
             selected_idx: 0,
+            recent_ids: Vec::new(),
             _input_sub,
         }
     }
@@ -447,36 +639,51 @@ impl CommandPaletteView {
         _queue_view_active: bool,
         cx: &mut Context<Self>,
     ) {
-        let len = build_palette_actions(&self.query).len();
-        if delta > 0 {
-            let max_i = len.saturating_sub(1);
-            self.selected_idx = (self.selected_idx + delta as usize).min(max_i);
-        } else if delta < 0 {
-            self.selected_idx = self.selected_idx.saturating_sub((-delta) as usize);
+        let len = build_sections(&self.query, &self.recent_ids).0.len();
+        if len == 0 {
+            self.selected_idx = 0;
+            cx.notify();
+            return;
+        }
+        if delta == isize::MIN {
+            self.selected_idx = 0;
+        } else if delta == isize::MAX {
+            self.selected_idx = len - 1;
+        } else {
+            let next = (self.selected_idx as isize + delta).rem_euclid(len as isize);
+            self.selected_idx = next as usize;
         }
         cx.notify();
     }
 
     pub fn selected_action(&self, _queue_view_active: bool) -> Option<PaletteAction> {
-        let actions = build_palette_actions(&self.query);
+        let (actions, _) = build_sections(&self.query, &self.recent_ids);
         actions
             .get(self.selected_idx)
             .or_else(|| actions.first())
             .cloned()
     }
 
+    fn record_recent(&mut self, id: &'static str) {
+        self.recent_ids.retain(|&x| x != id);
+        self.recent_ids.insert(0, id);
+        self.recent_ids.truncate(6);
+    }
+
     fn execute_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(act) = self.selected_action(false) {
-            self.execute_action(act.run, window, cx);
+            self.execute_action(act.id, act.run, window, cx);
         }
     }
 
     fn execute_action(
         &mut self,
+        id: &'static str,
         run: fn(&mut MediaShackApp, &mut Window, &mut Context<MediaShackApp>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.record_recent(id);
         let _ = self.app.update(cx, |app, cx| {
             app.palette.palette_open = false;
             (run)(app, window, cx);
@@ -493,8 +700,11 @@ impl CommandPaletteView {
 
 impl Render for CommandPaletteView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let actions = build_palette_actions(&self.query);
-        let sel = self.selected_idx.min(actions.len().saturating_sub(1));
+        let (flat, sections) = build_sections(&self.query, &self.recent_ids);
+        let total_results = flat.len();
+        let has_query = !self.query.trim().is_empty();
+        let sel = self.selected_idx.min(total_results.saturating_sub(1));
+        let query_snapshot = self.query.clone();
 
         modal_backdrop(
             "cmd-palette-backdrop",
@@ -502,8 +712,8 @@ impl Render for CommandPaletteView {
                 this.close(cx);
             }),
             div()
-                .w(px(560.0))
-                .max_h(px(460.0))
+                .w(px(580.0))
+                .max_h(px(500.0))
                 .flex()
                 .flex_col()
                 .rounded(px(12.0))
@@ -513,13 +723,14 @@ impl Render for CommandPaletteView {
                 .shadow_2xl()
                 .overflow_hidden()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // Header search row
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(10.0))
-                        .h(px(52.0))
-                        .px(px(16.0))
+                        .h(px(50.0))
+                        .px(px(14.0))
                         .border_b_1()
                         .border_color(Palette::border())
                         .child(lucide_icon(IconName::Command, 15.0, Palette::accent_text()))
@@ -542,82 +753,226 @@ impl Render for CommandPaletteView {
                                         .border_0(),
                                 ),
                         )
+                        .when(has_query, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(Palette::muted())
+                                    .child(format!(
+                                        "{total_results} {}",
+                                        if total_results == 1 {
+                                            "match"
+                                        } else {
+                                            "matches"
+                                        }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("cmd-palette-clear-query")
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .bg(Palette::surface_elevated())
+                                    .border_1()
+                                    .border_color(Palette::border())
+                                    .hover(|s| {
+                                        s.bg(Palette::surface_elevated_hover())
+                                            .border_color(Palette::border_strong())
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(Palette::text())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reset_and_focus(window, cx);
+                                    }))
+                                    .child("Clear"),
+                            )
+                        })
                         .child(
                             div()
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
                                 .bg(Palette::surface_elevated())
-                                .text_xs()
+                                .border_1()
+                                .border_color(Palette::border())
+                                .text_size(px(10.5))
                                 .text_color(Palette::muted())
                                 .child("Esc"),
                         ),
                 )
+                // Grouped command list
                 .child(
                     div()
                         .id("cmd-palette-list")
                         .flex()
                         .flex_col()
-                        .max_h(px(360.0))
-                        .p(px(6.0))
-                        .gap(px(2.0))
-                        .when(actions.is_empty(), |d| {
+                        .max_h(px(390.0))
+                        .p(px(8.0))
+                        .gap(px(6.0))
+                        .when(sections.is_empty(), |d| {
                             d.child(
                                 div()
-                                    .p(px(18.0))
-                                    .text_xs()
-                                    .text_color(Palette::muted())
-                                    .child("No matching commands."),
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(4.0))
+                                    .py(px(26.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(format!(
+                                                "No commands matching \"{}\"",
+                                                query_snapshot.trim()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(Palette::muted())
+                                            .child("Try searching for a workspace mode, theme, or tool."),
+                                    ),
                             )
                         })
-                        .children(actions.into_iter().enumerate().map(|(i, act)| {
-                            let active = i == sel;
-                            let run = act.run;
+                        .children(sections.into_iter().map(|sec| {
+                            let is_recent = sec.is_recent;
+                            let show_cat_pill = has_query || is_recent;
+                            let q_for_sec = query_snapshot.clone();
                             div()
-                                .id(SharedString::from(format!("pal-item-{i}")))
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(7.0))
-                                .cursor_pointer()
-                                .bg(if active {
-                                    Palette::accent_soft()
-                                } else {
-                                    rgba(0x00000000)
+                                .flex_col()
+                                .gap(px(2.0))
+                                .when(!has_query, |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(8.0))
+                                            .pt(px(2.0))
+                                            .pb(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(Palette::muted())
+                                                    .child(sec.title.to_ascii_uppercase()),
+                                            )
+                                            .when(is_recent, |hdr| {
+                                                hdr.child(
+                                                    div()
+                                                        .id("cmd-palette-clear-recent")
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(Palette::hover_bg())
+                                                                .text_color(Palette::text())
+                                                        })
+                                                        .text_size(px(10.0))
+                                                        .text_color(Palette::muted())
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.recent_ids.clear();
+                                                            this.selected_idx = 0;
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Clear"),
+                                                )
+                                            }),
+                                    )
                                 })
-                                .hover(|s| s.bg(Palette::surface_elevated()))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.execute_action(run, window, cx);
+                                .children(sec.items.into_iter().map(|(flat_idx, act)| {
+                                    let active = flat_idx == sel;
+                                    let run = act.run;
+                                    let act_id = act.id;
+                                    let has_shortcut = !act.shortcut.is_empty();
+                                    div()
+                                        .id(SharedString::from(format!("pal-item-{flat_idx}")))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .cursor_pointer()
+                                        .bg(if active {
+                                            Palette::accent_soft()
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            Palette::accent_border()
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .hover(|s| s.bg(Palette::surface_elevated()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.execute_action(act_id, run, window, cx);
+                                        }))
+                                        .child(render_highlighted_label(
+                                            &act.label,
+                                            &q_for_sec,
+                                            active,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .flex_shrink_0()
+                                                .when(show_cat_pill, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
+                                                            .rounded_full()
+                                                            .bg(Palette::surface_elevated())
+                                                            .text_size(px(10.0))
+                                                            .text_color(Palette::muted())
+                                                            .child(act.category),
+                                                    )
+                                                })
+                                                .when(has_shortcut, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(Palette::surface_elevated())
+                                                            .border_1()
+                                                            .border_color(Palette::border())
+                                                            .text_size(px(10.0))
+                                                            .text_color(Palette::muted())
+                                                            .child(act.shortcut),
+                                                    )
+                                                }),
+                                        )
                                 }))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(if active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if active {
-                                            Palette::accent_text()
-                                        } else {
-                                            Palette::text()
-                                        })
-                                        .child(act.label),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(Palette::surface_elevated())
-                                        .text_xs()
-                                        .text_color(Palette::muted())
-                                        .child(act.category),
-                                )
                         }))
                         .overflow_y_scrollbar(),
+                )
+                // Footer hints bar
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .bg(Palette::surface_elevated())
+                        .border_t_1()
+                        .border_color(Palette::border())
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .child("↑↓ navigate · ↵ run · esc close")
+                        .child("⌘P / Ctrl+P toggle palette"),
                 ),
         )
     }

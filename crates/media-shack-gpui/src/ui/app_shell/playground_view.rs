@@ -228,6 +228,13 @@ pub(in crate::ui) enum PlaygroundCompareMode {
     Wipe,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum TradeoffYAxis {
+    EncodeTime,
+    Psnr,
+    Crf,
+}
+
 pub(in crate::ui) struct BuiltinPgPreset {
     pub id: &'static str,
     pub label: &'static str,
@@ -542,6 +549,7 @@ pub(in crate::ui) struct PlaygroundUiState {
     pub(in crate::ui) pin_a: Option<String>,
     pub(in crate::ui) pin_b: Option<String>,
     pub(in crate::ui) compare_mode: PlaygroundCompareMode,
+    pub(in crate::ui) tradeoff_y_axis: TradeoffYAxis,
     pub(in crate::ui) wipe_ratio: f64,
     pub(in crate::ui) wipe_dragging: Rc<Cell<bool>>,
     pub(in crate::ui) wipe_stage_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -636,6 +644,7 @@ impl PlaygroundUiState {
             pin_a: None,
             pin_b: None,
             compare_mode: PlaygroundCompareMode::SideBySide,
+            tradeoff_y_axis: TradeoffYAxis::EncodeTime,
             wipe_ratio: 0.5,
             wipe_dragging: Rc::new(Cell::new(false)),
             wipe_stage_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -2862,6 +2871,11 @@ impl MediaShackApp {
                         sess.and_then(|s| self.render_playground_savings_chart(s, cx)),
                         |d, chart| d.child(chart),
                     )
+                    // 4b. Collapsible Tradeoff Frontier Scatter Plot (when >= 2 variants ready)
+                    .when_some(
+                        sess.and_then(|s| self.render_playground_tradeoff_chart(s, cx)),
+                        |d, chart| d.child(chart),
+                    )
                     // 5. Gallery Grid (Original + Encoded Variants)
                     .when_some(sess, |d, s| {
                         d.child(self.render_playground_gallery_grid(s, cx))
@@ -3730,10 +3744,10 @@ impl MediaShackApp {
                                         .px(px(6.0))
                                         .py(px(2.0))
                                         .rounded(px(4.0))
-                                        .bg(rgba(0x0F172ACC))
+                                        .bg(Palette::compare_a())
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(Palette::compare_a_fg())
                                         .child(format!("A: {label_a}")),
                                 ),
                         )
@@ -3765,10 +3779,10 @@ impl MediaShackApp {
                                         .px(px(6.0))
                                         .py(px(2.0))
                                         .rounded(px(4.0))
-                                        .bg(rgba(0x0F172ACC))
+                                        .bg(Palette::compare_b())
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(Palette::compare_b_fg())
                                         .child(format!("B: {label_b}")),
                                 ),
                         )
@@ -3948,10 +3962,10 @@ impl MediaShackApp {
                                         .px(px(7.0))
                                         .py(px(2.0))
                                         .rounded(px(4.0))
-                                        .bg(rgba(0x0F172ACC))
+                                        .bg(Palette::compare_a())
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(Palette::compare_a_fg())
                                         .child(format!("A: {label_a} ({:.0}%)", ratio * 100.0)),
                                 )
                                 .child(
@@ -3962,10 +3976,10 @@ impl MediaShackApp {
                                         .px(px(7.0))
                                         .py(px(2.0))
                                         .rounded(px(4.0))
-                                        .bg(rgba(0x0F172ACC))
+                                        .bg(Palette::compare_b())
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xFFFFFF))
+                                        .text_color(Palette::compare_b_fg())
                                         .child(format!("B: {label_b} ({:.0}%)", (1.0 - ratio) * 100.0)),
                                 )
                                 .child(
@@ -4375,6 +4389,384 @@ impl MediaShackApp {
                 .child(div().flex().flex_col().gap(px(2.0)).children(rows))
                 .into_any_element(),
         )
+    }
+
+    fn render_playground_tradeoff_chart(
+        &self,
+        sess: &PlaygroundSession,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pg = &self.playground_ui;
+        let ready: Vec<&media_shack_core::playground::PlaygroundVariant> = sess
+            .variants
+            .iter()
+            .filter(|v| v.status == PlaygroundVariantStatus::Ready && v.size_ratio_pct.is_some())
+            .collect();
+        if ready.len() < 2 {
+            return None;
+        }
+
+        let is_open = self.settings.ui_settings.playground_tradeoff_open;
+        let y_axis = pg.tradeoff_y_axis;
+
+        struct PlotPoint<'a> {
+            v: &'a media_shack_core::playground::PlaygroundVariant,
+            x: f64,
+            y: f64,
+            pareto: bool,
+        }
+
+        let mut points: Vec<PlotPoint<'_>> = ready
+            .iter()
+            .filter_map(|&v| {
+                let x = v.size_ratio_pct?;
+                let y = match y_axis {
+                    TradeoffYAxis::EncodeTime => v.elapsed_secs?,
+                    TradeoffYAxis::Psnr => {
+                        let (_, _, psnr) = pg.delta_images.get(&v.id)?;
+                        if psnr.is_finite() {
+                            *psnr
+                        } else {
+                            return None;
+                        }
+                    }
+                    TradeoffYAxis::Crf => v.recipe.crf as f64,
+                };
+                Some(PlotPoint {
+                    v,
+                    x,
+                    y,
+                    pareto: false,
+                })
+            })
+            .collect();
+
+        // Compute Pareto frontier: minimize X (size_ratio_pct); minimize Y for EncodeTime/Crf, maximize Y for Psnr.
+        // For Crf, compute frontier per codec since CRF scales differ across codecs.
+        let higher_y_better = y_axis == TradeoffYAxis::Psnr;
+        for i in 0..points.len() {
+            let mut dominated = false;
+            for j in 0..points.len() {
+                if i == j {
+                    continue;
+                }
+                if y_axis == TradeoffYAxis::Crf && points[i].v.recipe.codec != points[j].v.recipe.codec
+                {
+                    continue;
+                }
+                let x_no_worse = points[j].x <= points[i].x + 1e-6;
+                let x_strictly_better = points[j].x < points[i].x - 1e-6;
+                let (y_no_worse, y_strictly_better) = if higher_y_better {
+                    (
+                        points[j].y >= points[i].y - 1e-6,
+                        points[j].y > points[i].y + 1e-6,
+                    )
+                } else {
+                    (
+                        points[j].y <= points[i].y + 1e-6,
+                        points[j].y < points[i].y - 1e-6,
+                    )
+                };
+                if x_no_worse && y_no_worse && (x_strictly_better || y_strictly_better) {
+                    dominated = true;
+                    break;
+                }
+            }
+            points[i].pareto = !dominated;
+        }
+
+        let pareto_count = points.iter().filter(|p| p.pareto).count();
+
+        let (x_min, x_max) = points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.x), hi.max(p.x))
+            });
+        let (y_min, y_max) = points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p.y), hi.max(p.y))
+            });
+        let x_span = (x_max - x_min).max(1.0);
+        let y_span = (y_max - y_min).max(0.1);
+
+        let y_label = match y_axis {
+            TradeoffYAxis::EncodeTime => "Encode time (s, lower is faster)",
+            TradeoffYAxis::Psnr => "Frame PSNR (dB, higher is better)",
+            TradeoffYAxis::Crf => "CRF (lower is higher quality)",
+        };
+
+        let mut card = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(Palette::surface())
+            .border_1()
+            .border_color(Palette::border())
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("pg-tradeoff-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.ui_settings.playground_tradeoff_open =
+                                    !this.settings.ui_settings.playground_tradeoff_open;
+                                this.persist_settings();
+                                cx.notify();
+                            }))
+                            .child(lucide_icon(
+                                if is_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                13.0,
+                                Palette::muted(),
+                            ))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child("Tradeoff Frontier"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(Palette::muted())
+                                    .child(format!(
+                                        "{} variants · {} Pareto-optimal",
+                                        points.len(),
+                                        pareto_count
+                                    )),
+                            ),
+                    )
+                    .when(is_open, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(choice_pill(
+                                    "pg-tf-axis-time",
+                                    "Encode time",
+                                    y_axis == TradeoffYAxis::EncodeTime,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.playground_ui.tradeoff_y_axis =
+                                            TradeoffYAxis::EncodeTime;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(choice_pill(
+                                    "pg-tf-axis-psnr",
+                                    "Frame PSNR",
+                                    y_axis == TradeoffYAxis::Psnr,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.playground_ui.tradeoff_y_axis = TradeoffYAxis::Psnr;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(choice_pill(
+                                    "pg-tf-axis-crf",
+                                    "CRF",
+                                    y_axis == TradeoffYAxis::Crf,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.playground_ui.tradeoff_y_axis = TradeoffYAxis::Crf;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                    }),
+            );
+
+        if is_open {
+            if points.is_empty() {
+                card = card.child(
+                    div()
+                        .py(px(14.0))
+                        .text_color(Palette::muted())
+                        .child("No frame PSNR measurements yet — seek or decode a frame to populate PSNR."),
+                );
+            } else {
+                let plot_area = div()
+                    .relative()
+                    .w_full()
+                    .h(px(180.0))
+                    .rounded(px(8.0))
+                    .bg(Palette::canvas())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .overflow_hidden()
+                    // Subtle horizontal gridlines
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(relative(0.25))
+                            .h(px(1.0))
+                            .bg(Palette::border()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(relative(0.5))
+                            .h(px(1.0))
+                            .bg(Palette::border()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .top(relative(0.75))
+                            .h(px(1.0))
+                            .bg(Palette::border()),
+                    )
+                    // Axis range readouts
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(4.0))
+                            .left(px(6.0))
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .child(format!("{:.1}", y_max)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(4.0))
+                            .left(px(6.0))
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .child(format!("{:.1} · X: {:.0}%", y_min, x_min)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(px(4.0))
+                            .right(px(6.0))
+                            .text_size(px(10.0))
+                            .text_color(Palette::muted())
+                            .child(format!("{:.0}% of orig", x_max)),
+                    )
+                    // Scatter points
+                    .children(points.iter().enumerate().map(|(pi, pt)| {
+                        let norm_x = ((pt.x - x_min) / x_span).clamp(0.0, 1.0);
+                        let norm_y = ((pt.y - y_min) / y_span).clamp(0.0, 1.0);
+                        let left_frac = (0.06 + norm_x * 0.88) as f32;
+                        let top_frac = (0.86 - norm_y * 0.74) as f32;
+                        let vid = pt.v.id.clone();
+                        let is_a = pg.pin_a.as_deref() == Some(pt.v.id.as_str());
+                        let is_b = pg.pin_b.as_deref() == Some(pt.v.id.as_str());
+                        let dot_color = if is_a {
+                            Palette::compare_a()
+                        } else if is_b {
+                            Palette::compare_b()
+                        } else if pt.pareto {
+                            Palette::ok()
+                        } else {
+                            Palette::accent()
+                        };
+                        let ring_color = if is_a {
+                            Palette::compare_a()
+                        } else if is_b {
+                            Palette::compare_b()
+                        } else if pt.pareto {
+                            Palette::ok()
+                        } else {
+                            Palette::border()
+                        };
+                        let short_lbl = pt.v.label.clone();
+
+                        div()
+                            .id(SharedString::from(format!("pg-tf-pt-{pi}")))
+                            .absolute()
+                            .left(relative(left_frac))
+                            .top(relative(top_frac))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                if ev.modifiers().shift {
+                                    this.playground_ui.pin_a = Some(vid.clone());
+                                } else {
+                                    if this.playground_ui.pin_a.is_none() {
+                                        this.playground_ui.pin_a = Some(ORIGINAL_KEY.to_string());
+                                    }
+                                    this.playground_ui.pin_b = Some(vid.clone());
+                                }
+                                this.playground_ui.recompute_derived_images();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .w(if is_a || is_b || pt.pareto {
+                                        px(12.0)
+                                    } else {
+                                        px(9.0)
+                                    })
+                                    .h(if is_a || is_b || pt.pareto {
+                                        px(12.0)
+                                    } else {
+                                        px(9.0)
+                                    })
+                                    .rounded_full()
+                                    .bg(dot_color)
+                                    .border_2()
+                                    .border_color(ring_color),
+                            )
+                            .when(is_a || is_b || pt.pareto, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(Palette::surface())
+                                        .border_1()
+                                        .border_color(ring_color)
+                                        .text_size(px(9.5))
+                                        .text_color(Palette::text())
+                                        .child(if is_a {
+                                            format!("A · {short_lbl}")
+                                        } else if is_b {
+                                            format!("B · {short_lbl}")
+                                        } else {
+                                            short_lbl
+                                        }),
+                                )
+                            })
+                    }));
+
+                card = card.child(plot_area).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.0))
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .child(format!("X: Output % of original  ·  Y: {y_label}"))
+                        .child("Click dot to pin B · Shift+Click to pin A · Green = Pareto frontier"),
+                );
+            }
+        }
+
+        Some(card.into_any_element())
     }
 
     fn render_playground_gallery_grid(

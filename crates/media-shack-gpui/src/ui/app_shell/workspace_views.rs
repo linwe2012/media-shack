@@ -17,6 +17,37 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
 
+fn explore_savings_rates(codec: &str) -> Option<(f64, f64)> {
+    let c = codec.trim().to_ascii_uppercase();
+    if c.is_empty() {
+        return None;
+    }
+    match c.as_str() {
+        "H264" | "AVC1" => Some((0.35, 0.55)),
+        "PRORES" => Some((0.65, 0.85)),
+        "MPEG2VIDEO" | "MPEG2" | "MPEG4" | "MSMPEG4V3" | "VC1" | "WMV1" | "WMV2" | "WMV3"
+        | "VP8" | "MJPEG" | "XVID" | "DIVX" | "MPEG1VIDEO" | "FLV1" | "THEORA" => {
+            Some((0.40, 0.65))
+        }
+        "VP9" => Some((0.10, 0.25)),
+        "HEVC" | "H265" | "AV1" => Some((0.0, 0.0)),
+        _ => Some((0.25, 0.45)),
+    }
+}
+
+fn explore_codec_bucket_color(bucket: &str) -> Rgba {
+    match bucket {
+        "HEVC" => Palette::ok(),
+        "AV1" => Palette::accent(),
+        "H.264" => Palette::warn(),
+        "ProRes" => Palette::compare_b(),
+        "VP9" => Palette::compare_a(),
+        "Legacy" => Palette::danger(),
+        "Unprobed" => Palette::muted(),
+        _ => Palette::muted(),
+    }
+}
+
 impl MediaShackApp {
     pub(in crate::ui) fn metric_bar_ratio_and_color(&self, job: &JobRowSummary) -> Option<(f32, Rgba)> {
         match self.transcode.metric_bar_kind {
@@ -2794,6 +2825,7 @@ impl MediaShackApp {
         if active_mode == TabType::Explore {
             container = container.child(self.render_explore_filter_bar(cx));
             if !self.transcode.stats_view_active {
+                container = container.child(self.render_explore_insights_bar(cx));
                 if let Some(fwd_strip) = self.render_explore_forward_ready_strip(cx) {
                     container = container.child(fwd_strip);
                 }
@@ -2818,6 +2850,287 @@ impl MediaShackApp {
         }
     }
 
+    pub(in crate::ui) fn render_explore_insights_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(rows) = self.active_rows() else {
+            return div().into_any_element();
+        };
+        if rows.is_empty() {
+            return div().into_any_element();
+        }
+
+        let visible: Vec<&crate::db::JobRowSummary> = self
+            .filter
+            .cached_filtered_indices
+            .iter()
+            .filter_map(|&idx| rows.get(idx))
+            .collect();
+
+        let total_visible = visible.len();
+        let mut visible_bytes = 0u64;
+        let mut est_save_low = 0.0f64;
+        let mut est_save_high = 0.0f64;
+        let mut unprobed_count = 0usize;
+        for j in &visible {
+            let bytes = j.effective_bytes();
+            visible_bytes = visible_bytes.saturating_add(bytes);
+            if j.needs_probe || j.video_codec.is_empty() {
+                unprobed_count += 1;
+            } else if let Some((lo, hi)) = explore_savings_rates(&j.video_codec) {
+                est_save_low += bytes as f64 * lo;
+                est_save_high += bytes as f64 * hi;
+            }
+        }
+
+        // Codec distribution across all rows in this tab
+        let mut bucket_counts: HashMap<&'static str, (usize, u64)> = HashMap::new();
+        let mut total_all_bytes = 0u64;
+        for j in rows.iter() {
+            let b = super::filters::explore_codec_bucket_name(j);
+            let bytes = j.effective_bytes();
+            total_all_bytes = total_all_bytes.saturating_add(bytes);
+            let entry = bucket_counts.entry(b).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(bytes);
+        }
+        let mut buckets: Vec<(&'static str, usize, u64)> = bucket_counts
+            .into_iter()
+            .map(|(k, (c, b))| (k, c, b))
+            .collect();
+        buckets.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+
+        let active_smart = self.filter.explore_smart_filter;
+        let active_bucket = self.filter.explore_codec_bucket.clone();
+        let has_triage_filter =
+            active_smart != ExploreSmartFilter::None || active_bucket.is_some();
+
+        let smart_chips: [(&'static str, &'static str, ExploreSmartFilter); 5] = [
+            ("explore-smart-legacy", "Legacy codecs", ExploreSmartFilter::Legacy),
+            ("explore-smart-4k", "4K+", ExploreSmartFilter::Uhd),
+            ("explore-smart-br", "≥ 15 Mbps", ExploreSmartFilter::HighBitrate),
+            ("explore-smart-size", "≥ 1 GB", ExploreSmartFilter::Large),
+            ("explore-smart-unprobed", "Unprobed", ExploreSmartFilter::Unprobed),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .bg(Palette::surface())
+            .border_b_1()
+            .border_color(Palette::border())
+            .text_xs()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(format!(
+                                        "{total_visible} clips · {}",
+                                        format_bytes(visible_bytes)
+                                    )),
+                            )
+                            .when(est_save_high >= 1024.0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(Palette::ok_soft())
+                                        .text_color(Palette::ok())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(format!(
+                                            "Est. savings {}–{}",
+                                            format_bytes(est_save_low.round() as u64),
+                                            format_bytes(est_save_high.round() as u64)
+                                        )),
+                                )
+                            })
+                            .when(unprobed_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(Palette::warn_soft())
+                                        .text_color(Palette::warn())
+                                        .child(format!("{unprobed_count} unprobed")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .children(smart_chips.into_iter().map(|(id, label, filter_val)| {
+                                let is_on = active_smart == filter_val;
+                                choice_pill(
+                                    id,
+                                    label,
+                                    is_on,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.filter.explore_smart_filter =
+                                            if this.filter.explore_smart_filter == filter_val {
+                                                ExploreSmartFilter::None
+                                            } else {
+                                                filter_val
+                                            };
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }),
+                                )
+                            }))
+                            .when(has_triage_filter, |d| {
+                                d.child(modal_btn(
+                                    "explore-triage-clear",
+                                    "Clear",
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.filter.explore_smart_filter = ExploreSmartFilter::None;
+                                        this.filter.explore_codec_bucket = None;
+                                        this.rebuild_filtered_cache();
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    ),
+            )
+            // Codec distribution bar + interactive legend
+            .when(!buckets.is_empty(), |d| {
+                let denom = if total_all_bytes > 0 {
+                    total_all_bytes as f32
+                } else {
+                    rows.len().max(1) as f32
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .w_full()
+                                .h(px(7.0))
+                                .rounded(px(4.0))
+                                .overflow_hidden()
+                                .bg(Palette::surface_elevated())
+                                .gap(px(1.0))
+                                .children(buckets.iter().enumerate().map(|(bi, (name, count, bytes))| {
+                                    let weight = if total_all_bytes > 0 {
+                                        (*bytes as f32 / denom).max(0.02)
+                                    } else {
+                                        (*count as f32 / denom).max(0.02)
+                                    };
+                                    let is_selected =
+                                        active_bucket.as_deref() == Some(*name);
+                                    let dimmed = active_bucket.is_some() && !is_selected;
+                                    let color = explore_codec_bucket_color(name);
+                                    let bucket_name = (*name).to_string();
+                                    div()
+                                        .id(SharedString::from(format!("explore-codec-seg-{bi}")))
+                                        .flex_grow(1.0)
+                                        .flex_basis(relative(weight))
+                                        .h_full()
+                                        .bg(color)
+                                        .when(dimmed, |s| s.opacity(0.32))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.filter.explore_codec_bucket.as_deref()
+                                                == Some(bucket_name.as_str())
+                                            {
+                                                this.filter.explore_codec_bucket = None;
+                                            } else {
+                                                this.filter.explore_codec_bucket =
+                                                    Some(bucket_name.clone());
+                                            }
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .children(buckets.iter().enumerate().map(|(bi, (name, count, bytes))| {
+                                    let is_selected =
+                                        active_bucket.as_deref() == Some(*name);
+                                    let color = explore_codec_bucket_color(name);
+                                    let bucket_name = (*name).to_string();
+                                    div()
+                                        .id(SharedString::from(format!("explore-codec-leg-{bi}")))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .when(is_selected, |s| {
+                                            s.bg(Palette::accent_soft())
+                                                .border_1()
+                                                .border_color(Palette::accent())
+                                        })
+                                        .hover(|s| s.bg(Palette::hover_bg()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if this.filter.explore_codec_bucket.as_deref()
+                                                == Some(bucket_name.as_str())
+                                            {
+                                                this.filter.explore_codec_bucket = None;
+                                            } else {
+                                                this.filter.explore_codec_bucket =
+                                                    Some(bucket_name.clone());
+                                            }
+                                            this.rebuild_filtered_cache();
+                                            cx.notify();
+                                        }))
+                                        .child(div().w(px(7.0)).h(px(7.0)).rounded(px(2.0)).bg(color))
+                                        .child(
+                                            div()
+                                                .text_color(if is_selected {
+                                                    Palette::accent_text()
+                                                } else {
+                                                    Palette::text()
+                                                })
+                                                .font_weight(if is_selected {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .child(format!("{name} ({count})")),
+                                        )
+                                        .when(*bytes > 0, |s| {
+                                            s.child(
+                                                div()
+                                                    .text_color(Palette::muted())
+                                                    .child(format_bytes(*bytes)),
+                                            )
+                                        })
+                                })),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
     pub(in crate::ui) fn render_explore_forward_ready_strip(
         &self,
         cx: &mut Context<Self>,
@@ -2826,12 +3139,22 @@ impl MediaShackApp {
         let rows = self.active_rows()?;
         let mut compress_ids = Vec::new();
         let mut compress_bytes = 0u64;
+        let mut compress_save_low = 0.0f64;
+        let mut compress_save_high = 0.0f64;
+        let mut compress_unprobed = 0usize;
         let mut repair_ids = Vec::new();
         for j in rows.iter() {
             match meta.job_decisions.get(&j.id).map(String::as_str) {
                 Some("compress_balanced" | "compress_compact") => {
                     compress_ids.push(j.id.clone());
-                    compress_bytes = compress_bytes.saturating_add(j.effective_bytes());
+                    let bytes = j.effective_bytes();
+                    compress_bytes = compress_bytes.saturating_add(bytes);
+                    if j.needs_probe || j.video_codec.is_empty() {
+                        compress_unprobed += 1;
+                    } else if let Some((lo, hi)) = explore_savings_rates(&j.video_codec) {
+                        compress_save_low += bytes as f64 * lo;
+                        compress_save_high += bytes as f64 * hi;
+                    }
                 }
                 Some("repair") => {
                     repair_ids.push(j.id.clone());
@@ -2874,14 +3197,27 @@ impl MediaShackApp {
                                 .child("Ready to forward:"),
                         )
                         .when(comp_count > 0, |d| {
+                            let mut label = format!(
+                                "{comp_count} to Compress ({})",
+                                format_bytes(compress_bytes)
+                            );
+                            if compress_save_high >= 1024.0 {
+                                label.push_str(&format!(
+                                    " · Est. save {}–{}",
+                                    format_bytes(compress_save_low.round() as u64),
+                                    format_bytes(compress_save_high.round() as u64)
+                                ));
+                            }
+                            if compress_unprobed > 0 {
+                                label.push_str(&format!(
+                                    " · {compress_unprobed} unprobed excluded"
+                                ));
+                            }
                             d.child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(Palette::ok())
-                                    .child(format!(
-                                        "{comp_count} to Compress ({})",
-                                        format_bytes(compress_bytes)
-                                    )),
+                                    .child(label),
                             )
                         })
                         .when(rep_count > 0, |d| {

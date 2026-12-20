@@ -1266,11 +1266,19 @@ impl MediaShackApp {
                 d.child(div().p(px(20.0)).text_xs().text_color(Palette::muted()).child(empty))
             })
             .children(groups.iter().enumerate().map(|(gi, grp)| {
+                let quality_scores =
+                    super::duplicate_compare::score_duplicate_members(&grp.members);
                 let selected_keeper: Option<String> = org
                     .catalog_dup_keeper_by_group
                     .get(&grp.group_id)
                     .filter(|cid| grp.members.iter().any(|m| &m.entry.asset_id == *cid))
                     .cloned()
+                    .or_else(|| {
+                        quality_scores
+                            .iter()
+                            .find(|s| s.recommended)
+                            .map(|s| s.asset_id.clone())
+                    })
                     .or_else(|| {
                         grp.members
                             .iter()
@@ -1396,7 +1404,69 @@ impl MediaShackApp {
                                             .text_color(Palette::text())
                                             .truncate()
                                             .child(m.entry.path.clone()),
-                                    ),
+                                    )
+                                    .when_some(quality_scores.get(mi), |d, qs| {
+                                        d.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .flex_shrink_0()
+                                                .child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(if qs.recommended {
+                                                            Palette::ok_soft()
+                                                        } else {
+                                                            Palette::surface_elevated()
+                                                        })
+                                                        .text_color(if qs.recommended {
+                                                            Palette::ok()
+                                                        } else {
+                                                            Palette::muted()
+                                                        })
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(format!("{} pts", qs.score)),
+                                                )
+                                                .when(qs.recommended, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(Palette::ok_soft())
+                                                            .text_color(Palette::ok())
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child("Recommended"),
+                                                    )
+                                                })
+                                                .children(qs.badges.iter().take(3).map(|b| {
+                                                    let (bg, fg) = match b.tone {
+                                                        super::duplicate_compare::QualityBadgeTone::Good => {
+                                                            (Palette::ok_soft(), Palette::ok())
+                                                        }
+                                                        super::duplicate_compare::QualityBadgeTone::Warn => {
+                                                            (Palette::warn_soft(), Palette::warn())
+                                                        }
+                                                        super::duplicate_compare::QualityBadgeTone::Danger => {
+                                                            (Palette::danger_soft(), Palette::danger())
+                                                        }
+                                                        super::duplicate_compare::QualityBadgeTone::Neutral => {
+                                                            (Palette::surface_elevated(), Palette::muted())
+                                                        }
+                                                    };
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(bg)
+                                                        .text_color(fg)
+                                                        .child(b.label.clone())
+                                                })),
+                                        )
+                                    }),
                             )
                             .when_some(self.duplicate_pair_buttons(grp, m, mi, cx), |d, buttons| d.child(buttons))
                             .child(

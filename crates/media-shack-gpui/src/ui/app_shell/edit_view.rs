@@ -109,6 +109,10 @@ pub(in crate::ui) struct EditUiState {
     pub op_progress: Option<VideoOpProgress>,
     pub op_result: Option<VideoOpResult>,
     pub op_error: Option<String>,
+    pub merge_selected_idx: Option<usize>,
+    pub chapter_selected_idx: Option<usize>,
+    pub chapters_undo: Option<Vec<ChapterMarker>>,
+    pub chapters_auto_count: usize,
 }
 
 impl EditUiState {
@@ -163,6 +167,10 @@ impl EditUiState {
             op_progress: None,
             op_result: None,
             op_error: None,
+            merge_selected_idx: None,
+            chapter_selected_idx: None,
+            chapters_undo: None,
+            chapters_auto_count: 5,
         }
     }
 }
@@ -400,6 +408,7 @@ impl MediaShackApp {
         match parse_chapter_list_text(&normalized) {
             Ok(parsed) => {
                 let count = parsed.len();
+                self.edit_ui.chapters_undo = Some(self.edit_ui.chapters_draft.clone());
                 self.edit_ui.chapters_draft = parsed;
                 self.edit_ui.chapters_import_open = false;
                 self.edit_ui.op_error = None;
@@ -1181,6 +1190,161 @@ impl MediaShackApp {
                     ),
             );
 
+        // Edit Tab Summary metrics card
+        {
+            let all_edit_paths = self.effective_edit_merge_paths();
+            let inc_edit_paths = self.effective_included_merge_paths();
+            let rows_opt = self.active_rows();
+            let mut inc_dur = 0.0f64;
+            let mut inc_bytes = 0u64;
+            if let Some(rows) = rows_opt {
+                for p in &inc_edit_paths {
+                    if let Some(r) = rows.iter().find(|r| &r.source_path == p) {
+                        inc_dur += r.duration_secs.unwrap_or(0.0).max(0.0);
+                        inc_bytes = inc_bytes.saturating_add(r.effective_bytes());
+                    }
+                }
+            }
+            let compat_label = match &self.edit_ui.preflight {
+                Some(pf) if !pf.blocking_errors.is_empty() => ("Blocked", Palette::danger()),
+                Some(pf) if pf.all_compatible => ("Stream Copy Ready", Palette::ok()),
+                Some(_) => ("Re-encode Needed", Palette::warn()),
+                None if self.edit_ui.preflight_busy => ("Checking…", Palette::accent_text()),
+                None => ("Not checked", Palette::muted()),
+            };
+            let tool_name = match sub_tool {
+                EditSubTool::Merge => "Merge",
+                EditSubTool::Rotate => "Rotate / Flip",
+                EditSubTool::Chapters => "Chapters",
+                EditSubTool::Hls => "M3U8 Util",
+            };
+            let steps_total = self.edit_ui.steps.len();
+            let steps_running = self
+                .edit_ui
+                .steps
+                .iter()
+                .filter(|s| s.status == "running")
+                .count();
+            let steps_done = self
+                .edit_ui
+                .steps
+                .iter()
+                .filter(|s| s.status == "done")
+                .count();
+            let steps_failed = self
+                .edit_ui
+                .steps
+                .iter()
+                .filter(|s| matches!(s.status.as_str(), "failed" | "stopped"))
+                .count();
+
+            scroll_col = scroll_col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(12.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(10.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_color(Palette::muted()).child("Clips:"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(format!("{}", all_edit_paths.len())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_color(Palette::muted()).child("Merge:"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(if inc_dur > 0.0 || inc_bytes > 0 {
+                                        format!(
+                                            "{} clips · {} · {}",
+                                            inc_edit_paths.len(),
+                                            format_timestamp_hms(inc_dur),
+                                            format_bytes_pub(inc_bytes)
+                                        )
+                                    } else {
+                                        format!("{} clips", inc_edit_paths.len())
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_color(Palette::muted()).child("Compat:"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(compat_label.1)
+                                    .child(compat_label.0),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().text_color(Palette::muted()).child("Tool:"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::accent_text())
+                                    .child(tool_name),
+                            ),
+                    )
+                    .when(steps_total > 0, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(div().text_color(Palette::muted()).child("Queue:"))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if steps_failed > 0 {
+                                            Palette::danger()
+                                        } else if steps_running > 0 {
+                                            Palette::accent_text()
+                                        } else {
+                                            Palette::ok()
+                                        })
+                                        .child(format!(
+                                            "{steps_done}/{steps_total} done{}",
+                                            if steps_running > 0 {
+                                                format!(" · {steps_running} running")
+                                            } else if steps_failed > 0 {
+                                                format!(" · {steps_failed} failed")
+                                            } else {
+                                                String::new()
+                                            }
+                                        )),
+                                ),
+                        )
+                    }),
+            );
+        }
+
         let queue_id = self.active_queue_id();
         let queue_running = self
             .edit_ui
@@ -1528,10 +1692,166 @@ impl MediaShackApp {
         let suggested_out = default_merge_output_path(included_paths, self.edit_ui.merge_container);
         let can_run = included_paths.len() >= 2 && !self.edit_ui.op_busy;
 
+        // Visual Merge Timeline Bar (when >= 1 clip included)
+        let merge_timeline_card = if !included_paths.is_empty() {
+            let mut segs: Vec<(String, f64, f64, String, String)> = Vec::with_capacity(included_paths.len());
+            let mut cursor = 0.0f64;
+            for p in included_paths {
+                let row_match = rows.and_then(|rs| rs.iter().find(|r| &r.source_path == p));
+                let dur = row_match
+                    .and_then(|r| r.duration_secs)
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let codec = row_match
+                    .map(|r| r.video_codec.clone())
+                    .unwrap_or_default();
+                let res = String::new();
+                let start = cursor;
+                cursor += dur;
+                segs.push((short_name(p), start, dur, codec, res));
+            }
+            let total_dur = cursor;
+            let seg_colors = [
+                Palette::accent(),
+                Palette::ok(),
+                Palette::compare_b(),
+                Palette::warn(),
+                Palette::compare_a(),
+            ];
+            let selected_idx = self
+                .edit_ui
+                .merge_selected_idx
+                .filter(|&i| i < segs.len());
+            let compat_badge = match &self.edit_ui.preflight {
+                Some(pf) if !pf.blocking_errors.is_empty() => ("Incompatible", Palette::danger_soft(), Palette::danger()),
+                Some(pf) if pf.all_compatible => ("Lossless Copy Ready", Palette::ok_soft(), Palette::ok()),
+                Some(_) => ("Re-encode Recommended", Palette::warn_soft(), Palette::warn()),
+                None => ("Run Preflight to verify", Palette::surface_elevated(), Palette::muted()),
+            };
+
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(Palette::surface())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(Palette::text())
+                                    .child(format!(
+                                        "Merge Timeline · {} clips{}",
+                                        segs.len(),
+                                        if total_dur > 0.0 {
+                                            format!(" · {}", format_timestamp_hms(total_dur))
+                                        } else {
+                                            String::new()
+                                        }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(compat_badge.1)
+                                    .text_color(compat_badge.2)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(compat_badge.0),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .w_full()
+                            .h(px(18.0))
+                            .rounded(px(5.0))
+                            .overflow_hidden()
+                            .bg(Palette::canvas())
+                            .gap(if self.edit_ui.merge_add_chapters { px(2.0) } else { px(1.0) })
+                            .children(segs.iter().enumerate().map(|(si, (name, _, dur, _, _))| {
+                                let weight = if total_dur > 0.0 && *dur > 0.0 {
+                                    (*dur / total_dur) as f32
+                                } else {
+                                    1.0 / (segs.len().max(1) as f32)
+                                };
+                                let is_sel = selected_idx == Some(si);
+                                let col = seg_colors[si % seg_colors.len()];
+                                div()
+                                    .id(SharedString::from(format!("edit-merge-tl-seg-{si}")))
+                                    .flex_grow(1.0)
+                                    .flex_basis(relative(weight.max(0.03)))
+                                    .h_full()
+                                    .bg(col)
+                                    .when(!is_sel && selected_idx.is_some(), |s| s.opacity(0.45))
+                                    .when(is_sel, |s| s.border_1().border_color(Palette::text()))
+                                    .px(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.edit_ui.merge_selected_idx =
+                                            if this.edit_ui.merge_selected_idx == Some(si) {
+                                                None
+                                            } else {
+                                                Some(si)
+                                            };
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::accent_fg())
+                                            .truncate()
+                                            .child(format!("#{} {name}", si + 1)),
+                                    )
+                            })),
+                    )
+                    .when_some(selected_idx.and_then(|i| segs.get(i).map(|s| (i, s))), |d, (i, (name, start, dur, codec, res))| {
+                        let mut parts = vec![format!("#{} · {name}", i + 1)];
+                        if *dur > 0.0 {
+                            parts.push(format!(
+                                "{}–{} ({})",
+                                format_timestamp_hms(*start),
+                                format_timestamp_hms(*start + *dur),
+                                format_timestamp_hms(*dur)
+                            ));
+                        }
+                        if !codec.is_empty() {
+                            parts.push(codec.clone());
+                        }
+                        if !res.is_empty() {
+                            parts.push(res.clone());
+                        }
+                        d.child(
+                            div()
+                                .text_color(Palette::muted())
+                                .child(parts.join(" · ")),
+                        )
+                    }),
+            )
+        } else {
+            None
+        };
+
         div()
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .when_some(merge_timeline_card, |d, card| d.child(card))
             // 1. Ordered Clip Sequence Card
             .child(
                 div()
@@ -2470,19 +2790,424 @@ impl MediaShackApp {
                                             cx.notify();
                                         }),
                                     ))
+                                    .when(self.edit_ui.chapters_undo.is_some(), |el| {
+                                        el.child(modal_btn(
+                                            "edit-chap-undo",
+                                            "Undo",
+                                            false,
+                                            cx.listener(|this, _, _, cx| {
+                                                if let Some(prev) = this.edit_ui.chapters_undo.take()
+                                                {
+                                                    this.edit_ui.chapters_draft = prev;
+                                                    this.edit_ui.chapter_selected_idx = None;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ))
+                                    })
                                     .when(!self.edit_ui.chapters_draft.is_empty(), |el| {
                                         el.child(modal_btn(
                                             "edit-chap-clear-all",
                                             "Clear All",
                                             false,
                                             cx.listener(|this, _, _, cx| {
+                                                this.edit_ui.chapters_undo =
+                                                    Some(this.edit_ui.chapters_draft.clone());
                                                 this.edit_ui.chapters_draft.clear();
+                                                this.edit_ui.chapter_selected_idx = None;
                                                 cx.notify();
                                             }),
                                         ))
                                     }),
                             ),
                     )
+                    // Auto-Split, Chapter Timeline Bar & Live Validation Banner
+                    .child({
+                        let insp_dur = self
+                            .edit_ui
+                            .chapters_inspection
+                            .as_ref()
+                            .and_then(|i| i.duration_secs)
+                            .unwrap_or(0.0);
+                        let auto_n = self.edit_ui.chapters_auto_count.clamp(2, 20);
+                        let has_merge_clips = !self.effective_included_merge_paths().is_empty();
+                        let chaps = &self.edit_ui.chapters_draft;
+                        let max_chap_t = chaps
+                            .iter()
+                            .map(|c| c.start_secs)
+                            .fold(0.0f64, f64::max);
+                        let total_dur = if insp_dur > 0.0 {
+                            insp_dur
+                        } else if max_chap_t > 0.0 {
+                            max_chap_t * 1.15
+                        } else {
+                            0.0
+                        };
+
+                        // Validation checks
+                        let mut out_of_order = false;
+                        let mut dup_overlap = 0usize;
+                        let mut past_end = 0usize;
+                        for i in 0..chaps.len() {
+                            if insp_dur > 0.0 && chaps[i].start_secs > insp_dur + 0.05 {
+                                past_end += 1;
+                            }
+                            if i > 0 {
+                                if chaps[i].start_secs < chaps[i - 1].start_secs - 0.01 {
+                                    out_of_order = true;
+                                } else if (chaps[i].start_secs - chaps[i - 1].start_secs).abs()
+                                    < 0.05
+                                {
+                                    dup_overlap += 1;
+                                }
+                            }
+                        }
+                        let leading_gap = chaps
+                            .first()
+                            .map(|c| c.start_secs > 0.5)
+                            .unwrap_or(false);
+                        let has_issues = out_of_order || dup_overlap > 0 || past_end > 0 || leading_gap;
+
+                        let seg_colors = [
+                            Palette::accent(),
+                            Palette::ok(),
+                            Palette::compare_b(),
+                            Palette::warn(),
+                            Palette::compare_a(),
+                        ];
+                        let sel_chap = self
+                            .edit_ui
+                            .chapter_selected_idx
+                            .filter(|&i| i < chaps.len());
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            // Auto-Split row
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .text_xs()
+                                    .child(div().text_color(Palette::muted()).child("Auto-Split:"))
+                                    .child(modal_btn(
+                                        "edit-chap-auto-dec",
+                                        "−",
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.edit_ui.chapters_auto_count =
+                                                this.edit_ui.chapters_auto_count.saturating_sub(1).max(2);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(Palette::text())
+                                            .child(format!("{auto_n}")),
+                                    )
+                                    .child(modal_btn(
+                                        "edit-chap-auto-inc",
+                                        "+",
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.edit_ui.chapters_auto_count =
+                                                (this.edit_ui.chapters_auto_count + 1).min(20);
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .when(insp_dur > 0.0, |d| {
+                                        d.child(modal_btn(
+                                            "edit-chap-auto-even",
+                                            "Split Evenly",
+                                            false,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let n = this.edit_ui.chapters_auto_count.clamp(2, 20);
+                                                let step = insp_dur / (n as f64);
+                                                this.edit_ui.chapters_undo =
+                                                    Some(this.edit_ui.chapters_draft.clone());
+                                                this.edit_ui.chapters_draft = (0..n)
+                                                    .map(|i| ChapterMarker {
+                                                        start_secs: (i as f64) * step,
+                                                        end_secs: None,
+                                                        title: format!("Chapter {}", i + 1),
+                                                    })
+                                                    .collect();
+                                                this.edit_ui.chapter_selected_idx = None;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                    })
+                                    .when(has_merge_clips, |d| {
+                                        d.child(modal_btn(
+                                            "edit-chap-from-merge",
+                                            "From Merge Clips",
+                                            false,
+                                            cx.listener(|this, _, _, cx| {
+                                                let paths = this.effective_included_merge_paths();
+                                                let rows = this.active_rows();
+                                                let mut cursor = 0.0f64;
+                                                let mut next = Vec::with_capacity(paths.len());
+                                                for (i, p) in paths.iter().enumerate() {
+                                                    let title = Path::new(p)
+                                                        .file_stem()
+                                                        .map(|s| s.to_string_lossy().to_string())
+                                                        .unwrap_or_else(|| format!("Clip {}", i + 1));
+                                                    next.push(ChapterMarker {
+                                                        start_secs: cursor,
+                                                        end_secs: None,
+                                                        title,
+                                                    });
+                                                    let dur = rows
+                                                        .and_then(|rs| {
+                                                            rs.iter().find(|r| &r.source_path == p)
+                                                        })
+                                                        .and_then(|r| r.duration_secs)
+                                                        .unwrap_or(0.0)
+                                                        .max(0.0);
+                                                    cursor += dur;
+                                                }
+                                                if !next.is_empty() {
+                                                    this.edit_ui.chapters_undo =
+                                                        Some(this.edit_ui.chapters_draft.clone());
+                                                    this.edit_ui.chapters_draft = next;
+                                                    this.edit_ui.chapter_selected_idx = None;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ))
+                                    }),
+                            )
+                            // Chapter Timeline Bar
+                            .when(!chaps.is_empty() && total_dur > 0.0, |d| {
+                                let mut spans: Vec<(Option<usize>, String, f64, f64)> = Vec::new();
+                                if let Some(first) = chaps.first() {
+                                    if first.start_secs > 0.5 {
+                                        spans.push((
+                                            None,
+                                            "Leading gap".to_string(),
+                                            0.0,
+                                            first.start_secs.min(total_dur),
+                                        ));
+                                    }
+                                }
+                                for i in 0..chaps.len() {
+                                    let s = chaps[i].start_secs.clamp(0.0, total_dur);
+                                    let e = chaps
+                                        .get(i + 1)
+                                        .map(|n| n.start_secs.clamp(s, total_dur))
+                                        .unwrap_or(total_dur);
+                                    spans.push((Some(i), chaps[i].title.clone(), s, e));
+                                }
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .w_full()
+                                                .h(px(16.0))
+                                                .rounded(px(4.0))
+                                                .overflow_hidden()
+                                                .bg(Palette::canvas())
+                                                .gap(px(1.0))
+                                                .children(spans.iter().enumerate().map(
+                                                    |(si, (ci, title, s, e))| {
+                                                        let w = (((*e - *s) / total_dur) as f32)
+                                                            .max(0.02);
+                                                        let is_sel =
+                                                            ci.is_some() && sel_chap == *ci;
+                                                        let bg = match ci {
+                                                            Some(idx) => {
+                                                                seg_colors[idx % seg_colors.len()]
+                                                            }
+                                                            None => Palette::surface_elevated(),
+                                                        };
+                                                        let ci_copy = *ci;
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "edit-chap-tl-{si}"
+                                                            )))
+                                                            .flex_grow(1.0)
+                                                            .flex_basis(relative(w))
+                                                            .h_full()
+                                                            .bg(bg)
+                                                            .when(
+                                                                sel_chap.is_some() && !is_sel,
+                                                                |el| el.opacity(0.45),
+                                                            )
+                                                            .when(is_sel, |el| {
+                                                                el.border_1()
+                                                                    .border_color(Palette::text())
+                                                            })
+                                                            .px(px(4.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .overflow_hidden()
+                                                            .when(ci_copy.is_some(), |el| {
+                                                                el.cursor_pointer().on_click(
+                                                                    cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.edit_ui
+                                                                                .chapter_selected_idx =
+                                                                                if this.edit_ui.chapter_selected_idx
+                                                                                    == ci_copy
+                                                                                {
+                                                                                    None
+                                                                                } else {
+                                                                                    ci_copy
+                                                                                };
+                                                                            cx.notify();
+                                                                        },
+                                                                    ),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(if ci.is_some() {
+                                                                        Palette::accent_fg()
+                                                                    } else {
+                                                                        Palette::muted()
+                                                                    })
+                                                                    .truncate()
+                                                                    .child(title.clone()),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                        .when_some(
+                                            sel_chap.and_then(|idx| {
+                                                let s = chaps[idx].start_secs;
+                                                let e = chaps
+                                                    .get(idx + 1)
+                                                    .map(|n| n.start_secs)
+                                                    .unwrap_or(total_dur);
+                                                Some((idx, chaps[idx].title.clone(), s, e))
+                                            }),
+                                            |el, (idx, title, s, e)| {
+                                                el.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(Palette::muted())
+                                                        .child(format!(
+                                                            "Chapter {} · {title} · {}–{} ({})",
+                                                            idx + 1,
+                                                            format_timestamp_hms(s),
+                                                            format_timestamp_hms(e),
+                                                            format_timestamp_hms((e - s).max(0.0))
+                                                        )),
+                                                )
+                                            },
+                                        ),
+                                )
+                            })
+                            // Live Validation Banner
+                            .when(has_issues, |d| {
+                                let mut notes = Vec::new();
+                                if out_of_order {
+                                    notes.push("Chapters are out of order".to_string());
+                                }
+                                if dup_overlap > 0 {
+                                    notes.push(format!("{dup_overlap} duplicate/overlapping timestamp(s)"));
+                                }
+                                if past_end > 0 {
+                                    notes.push(format!("{past_end} chapter(s) start past video end"));
+                                }
+                                if leading_gap {
+                                    notes.push("First chapter starts after 00:00".to_string());
+                                }
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(Palette::warn_soft())
+                                        .border_1()
+                                        .border_color(Palette::warn())
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .text_color(Palette::warn())
+                                                .child(notes.join(" · ")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .when(out_of_order, |b| {
+                                                    b.child(modal_btn(
+                                                        "edit-chap-fix-sort",
+                                                        "Sort",
+                                                        false,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.edit_ui.chapters_undo = Some(
+                                                                this.edit_ui.chapters_draft.clone(),
+                                                            );
+                                                            this.edit_ui.chapters_draft.sort_by(
+                                                                |a, b| {
+                                                                    a.start_secs
+                                                                        .total_cmp(&b.start_secs)
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                })
+                                                .when(past_end > 0, |b| {
+                                                    b.child(modal_btn(
+                                                        "edit-chap-fix-past",
+                                                        "Remove past end",
+                                                        false,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.edit_ui.chapters_undo = Some(
+                                                                this.edit_ui.chapters_draft.clone(),
+                                                            );
+                                                            this.edit_ui.chapters_draft.retain(
+                                                                |c| c.start_secs <= insp_dur + 0.05,
+                                                            );
+                                                            this.edit_ui.chapter_selected_idx =
+                                                                None;
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                })
+                                                .when(leading_gap, |b| {
+                                                    b.child(modal_btn(
+                                                        "edit-chap-fix-zero",
+                                                        "+ 00:00",
+                                                        false,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.edit_ui.chapters_undo = Some(
+                                                                this.edit_ui.chapters_draft.clone(),
+                                                            );
+                                                            this.edit_ui.chapters_draft.insert(
+                                                                0,
+                                                                ChapterMarker {
+                                                                    start_secs: 0.0,
+                                                                    end_secs: None,
+                                                                    title: "Intro".to_string(),
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                }),
+                                        ),
+                                )
+                            })
+                    })
                     // Add chapter input row
                     .child(
                         div()
@@ -2638,7 +3363,10 @@ impl MediaShackApp {
                                         .hover(|s| s.bg(Palette::hover_bg()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if idx < this.edit_ui.chapters_draft.len() {
+                                                this.edit_ui.chapters_undo =
+                                                    Some(this.edit_ui.chapters_draft.clone());
                                                 this.edit_ui.chapters_draft.remove(idx);
+                                                this.edit_ui.chapter_selected_idx = None;
                                                 cx.notify();
                                             }
                                         }))

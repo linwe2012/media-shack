@@ -44,6 +44,7 @@ pub struct AppUiSettings {
     pub preview_muted: bool,
     pub quick_enqueue_expanded: bool,
     pub confirm_replace_original: bool,
+    pub playground_tradeoff_open: bool,
     pub replace_original_permanent_delete: bool,
     pub confirm_replace_larger: bool,
     /// GPUI-specific preview player mode: "internal_mpv" | "external"
@@ -81,6 +82,7 @@ impl Default for AppUiSettings {
             preview_muted: false,
             quick_enqueue_expanded: false,
             confirm_replace_original: true,
+            playground_tradeoff_open: true,
             replace_original_permanent_delete: true,
             confirm_replace_larger: true,
             preview_player: "internal_mpv".to_string(),

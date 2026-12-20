@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Default)]
 pub struct RepairUiState {
@@ -24,6 +25,7 @@ pub struct RepairUiState {
     pub standalone_path: Option<String>,
     pub standalone_diagnosis: Option<media_shack_core::recovery::DiagnosisReport>,
     pub standalone_report: Option<media_shack_core::recovery::RecoveryReport>,
+    pub copied_summary_key: Option<String>,
 }
 
 impl MediaShackApp {
@@ -519,15 +521,7 @@ impl MediaShackApp {
                             .child(sp),
                     )
                     .when_some(self.repair_ui.standalone_diagnosis.as_ref(), |d2, diag| {
-                        d2.child(div().text_xs().text_color(Palette::text()).child(format!(
-                            "{:?} · {} · ftyp={} moov={} mdat={} · {} anomaly(ies)",
-                            diag.container_kind,
-                            format_bytes_pub(diag.file_size),
-                            diag.has_ftyp,
-                            diag.has_moov,
-                            diag.has_mdat,
-                            diag.anomalies.len()
-                        )))
+                        d2.child(self.render_repair_diagnosis_card("standalone", diag, cx))
                     })
                     .child(modal_btn_when(
                         "rep-run-standalone",
@@ -575,12 +569,7 @@ impl MediaShackApp {
                     .when_some(
                         self.repair_ui.standalone_report.as_ref(),
                         |d2, rep| {
-                            d2.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Palette::ok())
-                                    .child(rep.honest_summary.clone()),
-                            )
+                            d2.child(self.render_repair_report_card("standalone", None, rep, None, cx))
                         },
                     )
                 })
@@ -796,13 +785,16 @@ impl MediaShackApp {
                             .child("MP4 / MOV Atom Diagnosis & Recovery"),
                     )
                     .when_some(state_opt.as_ref(), |d, st| {
+                        let (bg, fg) = repair_status_colors(&st.status);
                         d.child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
+                                .px(px(7.0))
+                                .py(px(1.5))
                                 .rounded_full()
-                                .bg(Palette::surface())
-                                .text_color(Palette::accent_text())
+                                .bg(bg)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fg)
                                 .child(st.status.clone()),
                         )
                     }),
@@ -883,72 +875,7 @@ impl MediaShackApp {
                     }),
             )
             .when_some(state_opt.as_ref().and_then(|s| s.diagnosis.as_ref()), |d, diag| {
-                let page = |label: &'static str, total, size, cx: &mut Context<Self>| {
-                    let key = (job.id.clone(), label);
-                    review_page(label, total, self.repair_ui.diagnosis_pages.get(&key).copied().unwrap_or(0),
-                        size, cx, move |app, next| { app.repair_ui.diagnosis_pages.insert(key.clone(), next); })
-                };
-                let atoms = page("repair-atoms", diag.atoms.len(), 10, cx);
-                let anomalies = page("repair-anomalies", diag.anomalies.len(), 5, cx);
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(Palette::text())
-                                .child(format!(
-                                    "Container: {:?} · {} · atoms: {} · ftyp={} moov={} mdat={}",
-                                    diag.container_kind,
-                                    format_bytes_pub(diag.file_size),
-                                    diag.atoms.len(),
-                                    diag.has_ftyp,
-                                    diag.has_moov,
-                                    diag.has_mdat,
-                                )),
-                        )
-                        .children(atoms.controls)
-                        .children(diag.atoms[atoms.rows].iter().map(|atom| {
-                            let ok = !atom.truncated && atom.malformed_reason.is_none();
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .bg(Palette::canvas())
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(Palette::text())
-                                        .child(format!("{} @ 0x{:x}", atom.tag, atom.offset)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(if ok { Palette::ok() } else { Palette::warn() })
-                                        .child(
-                                            atom.malformed_reason
-                                                .clone()
-                                                .unwrap_or_else(|| format_bytes_pub(atom.declared_size)),
-                                        ),
-                                )
-                        }))
-                        .children(anomalies.controls)
-                        .children(diag.anomalies[anomalies.rows].iter().map(|anom| {
-                            div()
-                                .px(px(7.0))
-                                .py(px(3.0))
-                                .rounded(px(5.0))
-                                .bg(Palette::warn_soft())
-                                .text_xs()
-                                .text_color(Palette::warn())
-                                .child(anom.clone())
-                        })),
-                )
+                d.child(self.render_repair_diagnosis_card(&job.id, diag, cx))
             })
             .when_some(state_opt.as_ref().and_then(|s| s.report.as_ref()), |d, rep| {
                 let sheet_path: Option<PathBuf> = state_opt
@@ -956,112 +883,472 @@ impl MediaShackApp {
                     .and_then(|s| s.preview_sheet_filename.as_ref())
                     .map(|f| this_sheet_path(&self.backend.scheduler.previews.preview_dir, f))
                     .filter(|p| p.is_file());
-                let out_path = rep.output_path.clone();
-                let j_json = jid_exp_json.clone();
-                let j_txt = jid_exp_txt.clone();
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .p(px(8.0))
-                        .rounded(px(7.0))
-                        .bg(Palette::canvas())
-                        .border_1()
-                        .border_color(Palette::border())
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(Palette::ok())
-                                .child(rep.honest_summary.clone()),
-                        )
-                        .when_some(sheet_path, |d2, sp| {
-                            d2.child(img(self.backend.image_source_for_path(sp)).w_full().h(px(140.0)).object_fit(ObjectFit::Contain))
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(5.0))
-                                .when_some(out_path, |d2, op| {
-                                    d2.child(modal_btn(
-                                        "rep-reveal-out",
-                                        "Reveal Recovered File",
-                                        false,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Err(e) = this.backend.reveal_output(&op) {
-                                                this.set_error(e);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ))
-                                })
-                                .child(modal_btn(
-                                    "rep-exp-json",
-                                    "Export JSON Report…",
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if this.block_test_file_access(cx) {
-                                            return;
-                                        }
-                                        let rx = cx.prompt_for_new_path(
-                                            &this.backend.app_data_dir,
-                                            Some("recovery_report.json"),
-                                        );
-                                        let j = j_json.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let Ok(Ok(Some(dest))) = rx.await else { return };
-                                            let _ = this.update(cx, |app, cx| {
-                                                match app.backend.export_tab_repair_report(
-                                                    &j,
-                                                    &dest.to_string_lossy(),
-                                                    "json",
-                                                ) {
-                                                    Ok(()) => app.set_status("Exported JSON recovery report."),
-                                                    Err(e) => app.set_error(e),
-                                                }
-                                                cx.notify();
-                                            });
-                                        })
-                                        .detach();
-                                    }),
-                                ))
-                                .child(modal_btn(
-                                    "rep-exp-txt",
-                                    "Export TXT Report…",
-                                    false,
-                                    cx.listener(move |this, _, _, cx| {
-                                        if this.block_test_file_access(cx) {
-                                            return;
-                                        }
-                                        let rx = cx.prompt_for_new_path(
-                                            &this.backend.app_data_dir,
-                                            Some("recovery_report.txt"),
-                                        );
-                                        let j = j_txt.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let Ok(Ok(Some(dest))) = rx.await else { return };
-                                            let _ = this.update(cx, |app, cx| {
-                                                match app.backend.export_tab_repair_report(
-                                                    &j,
-                                                    &dest.to_string_lossy(),
-                                                    "text",
-                                                ) {
-                                                    Ok(()) => app.set_status("Exported human-readable recovery report."),
-                                                    Err(e) => app.set_error(e),
-                                                }
-                                                cx.notify();
-                                            });
-                                        })
-                                        .detach();
-                                    }),
-                                )),
-                        ),
-                )
+                d.child(self.render_repair_report_card(
+                    &job.id,
+                    Some((jid_exp_json.clone(), jid_exp_txt.clone())),
+                    rep,
+                    sheet_path,
+                    cx,
+                ))
             })
             .into_any_element()
     }
+
+    fn copy_repair_summary(&mut self, key: String, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.repair_ui.copied_summary_key = Some(key.clone());
+        self.set_status("Copied repair summary to clipboard.");
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |app, cx| {
+                if app.repair_ui.copied_summary_key.as_deref() == Some(key.as_str()) {
+                    app.repair_ui.copied_summary_key = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_repair_diagnosis_card(
+        &self,
+        scope_id: &str,
+        diag: &media_shack_core::recovery::DiagnosisReport,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let page = |label: &'static str, total, size, cx: &mut Context<Self>| {
+            let key = (scope_id.to_string(), label);
+            review_page(
+                label,
+                total,
+                self.repair_ui.diagnosis_pages.get(&key).copied().unwrap_or(0),
+                size,
+                cx,
+                move |app, next| {
+                    app.repair_ui.diagnosis_pages.insert(key.clone(), next);
+                },
+            )
+        };
+        let atoms = page("repair-atoms", diag.atoms.len(), 10, cx);
+        let anomalies = page("repair-anomalies", diag.anomalies.len(), 5, cx);
+        let issue_count = diag.anomalies.len() + diag.missing_atoms.len();
+        let copy_key = format!("diag:{scope_id}");
+        let copied = self.repair_ui.copied_summary_key.as_deref() == Some(copy_key.as_str());
+        let copy_text = media_shack_core::recovery::format_diagnosis_human(diag);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(9.0))
+            .rounded(px(8.0))
+            .bg(Palette::canvas())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(if issue_count == 0 {
+                                        Palette::ok_soft()
+                                    } else {
+                                        Palette::warn_soft()
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if issue_count == 0 {
+                                        Palette::ok()
+                                    } else {
+                                        Palette::warn()
+                                    })
+                                    .child(if issue_count == 0 {
+                                        "Healthy Structure".to_string()
+                                    } else {
+                                        format!("{issue_count} Structural Issue{}", if issue_count == 1 { "" } else { "s" })
+                                    }),
+                            ),
+                    )
+                    .child(modal_btn(
+                        SharedString::from(format!("rep-copy-diag-{scope_id}")),
+                        if copied { "Copied" } else { "Copy summary" },
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.copy_repair_summary(copy_key.clone(), copy_text.clone(), cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .child(repair_stat_pill("Container", format!("{:?}", diag.container_kind), false))
+                    .child(repair_stat_pill("Size", format_bytes_pub(diag.file_size), false))
+                    .child(repair_stat_pill("Atoms", diag.atoms.len().to_string(), false))
+                    .child(repair_stat_pill("ftyp", if diag.has_ftyp { "OK" } else { "Missing" }.to_string(), !diag.has_ftyp))
+                    .child(repair_stat_pill("moov", if diag.has_moov { "OK" } else { "Missing" }.to_string(), !diag.has_moov))
+                    .child(repair_stat_pill("mdat", if diag.has_mdat { "OK" } else { "Missing" }.to_string(), !diag.has_mdat))
+                    .when(issue_count > 0, |d| {
+                        d.child(repair_stat_pill("Issues", issue_count.to_string(), true))
+                    }),
+            )
+            .when(!diag.missing_atoms.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::danger())
+                                .child("Missing:"),
+                        )
+                        .children(diag.missing_atoms.iter().map(|m| {
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(Palette::danger_soft())
+                                .border_1()
+                                .border_color(Palette::danger())
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(Palette::danger())
+                                .child(m.clone())
+                        })),
+                )
+            })
+            .children(atoms.controls)
+            .children(diag.atoms[atoms.rows].iter().map(|atom| {
+                let ok = !atom.truncated && atom.malformed_reason.is_none();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(if ok { Palette::surface() } else { Palette::danger_soft() })
+                    .border_1()
+                    .border_color(if ok { Palette::border() } else { Palette::danger() })
+                    .text_xs()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if ok { Palette::text() } else { Palette::danger() })
+                            .child(format!("{} @ 0x{:x}", atom.tag, atom.offset)),
+                    )
+                    .child(
+                        div()
+                            .text_color(if ok { Palette::ok() } else { Palette::danger() })
+                            .child(
+                                atom.malformed_reason
+                                    .clone()
+                                    .or_else(|| atom.truncated.then(|| "Truncated".to_string()))
+                                    .unwrap_or_else(|| format_bytes_pub(atom.declared_size)),
+                            ),
+                    )
+            }))
+            .children(anomalies.controls)
+            .children(diag.anomalies[anomalies.rows].iter().map(|anom| {
+                div()
+                    .px(px(7.0))
+                    .py(px(3.5))
+                    .rounded(px(5.0))
+                    .bg(Palette::warn_soft())
+                    .border_1()
+                    .border_color(Palette::warn())
+                    .text_xs()
+                    .text_color(Palette::warn())
+                    .child(anom.clone())
+            }))
+    }
+
+    fn render_repair_report_card(
+        &self,
+        scope_id: &str,
+        export_job_ids: Option<(String, String)>,
+        rep: &media_shack_core::recovery::RecoveryReport,
+        sheet_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let status_str = format!("{:?}", rep.overall_status);
+        let (st_bg, st_fg) = repair_status_colors(&status_str);
+        let copy_key = format!("rep:{scope_id}");
+        let copied = self.repair_ui.copied_summary_key.as_deref() == Some(copy_key.as_str());
+        let copy_text = media_shack_core::recovery::format_recovery_human(rep);
+        let out_path = rep.output_path.clone();
+        let strat_label = rep
+            .selected_strategy
+            .clone()
+            .unwrap_or_else(|| "None".to_string());
+
+        let mut log_lines: Vec<String> = Vec::new();
+        if !rep.provenance.recovered_data.is_empty() {
+            log_lines.push("RECOVERED:".to_string());
+            for l in &rep.provenance.recovered_data {
+                log_lines.push(format!("  + {l}"));
+            }
+        }
+        if !rep.provenance.inferred_metadata.is_empty() {
+            log_lines.push("INFERRED METADATA:".to_string());
+            for l in &rep.provenance.inferred_metadata {
+                log_lines.push(format!("  ~ {l}"));
+            }
+        }
+        if !rep.provenance.irrecoverable_or_omitted.is_empty() {
+            log_lines.push("IRRECOVERABLE / OMITTED:".to_string());
+            for l in &rep.provenance.irrecoverable_or_omitted {
+                log_lines.push(format!("  ! {l}"));
+            }
+        }
+        if !rep.candidates.is_empty() {
+            log_lines.push("CANDIDATE STRATEGIES:".to_string());
+            for c in &rep.candidates {
+                let state = if c.succeeded { "PASS" } else { "FAIL" };
+                let reason = c
+                    .rejection_reason
+                    .as_deref()
+                    .map(|r| format!(" — {r}"))
+                    .unwrap_or_default();
+                log_lines.push(format!(
+                    "  [{state}] {} (score {:.1}, {} frames, {} err, {}){reason}",
+                    c.strategy_name,
+                    c.score,
+                    c.decoded_video_frames,
+                    c.decode_error_count,
+                    format_bytes_pub(c.output_bytes),
+                ));
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .p(px(9.0))
+            .rounded(px(8.0))
+            .bg(Palette::canvas())
+            .border_1()
+            .border_color(Palette::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(st_bg)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(st_fg)
+                                    .child(status_str),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(Palette::muted())
+                                    .child(format!("{:.1}s", rep.elapsed_secs)),
+                            ),
+                    )
+                    .child(modal_btn(
+                        SharedString::from(format!("rep-copy-rep-{scope_id}")),
+                        if copied { "Copied" } else { "Copy summary" },
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            this.copy_repair_summary(copy_key.clone(), copy_text.clone(), cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(st_fg)
+                    .child(rep.honest_summary.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .child(repair_stat_pill("Strategy", strat_label, false))
+                    .child(repair_stat_pill("Segments", rep.segments.len().to_string(), false))
+                    .child(repair_stat_pill("Gaps", rep.gaps.len().to_string(), !rep.gaps.is_empty()))
+                    .child(repair_stat_pill(
+                        "Source Safe",
+                        if rep.input_untouched_verified { "Verified" } else { "Unverified" }.to_string(),
+                        !rep.input_untouched_verified,
+                    )),
+            )
+            .when_some(sheet_path, |d2, sp| {
+                d2.child(
+                    img(self.backend.image_source_for_path(sp))
+                        .w_full()
+                        .h(px(140.0))
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
+            .when(!log_lines.is_empty(), |d2| {
+                d2.child(
+                    div()
+                        .id(SharedString::from(format!("rep-logs-{scope_id}")))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .max_h(px(150.0))
+                        .p(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(Palette::surface())
+                        .border_1()
+                        .border_color(Palette::border())
+                        .text_size(px(10.5))
+                        .text_color(Palette::muted())
+                        .children(log_lines.into_iter().map(|line| div().child(line)))
+                        .overflow_y_scrollbar(),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(5.0))
+                    .when_some(out_path, |d2, op| {
+                        d2.child(modal_btn(
+                            SharedString::from(format!("rep-reveal-out-{scope_id}")),
+                            "Reveal Recovered File",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                if let Err(e) = this.backend.reveal_output(&op) {
+                                    this.set_error(e);
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when_some(export_job_ids, |d2, (j_json, j_txt)| {
+                        d2.child(modal_btn(
+                            "rep-exp-json",
+                            "Export JSON Report…",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.block_test_file_access(cx) {
+                                    return;
+                                }
+                                let rx = cx.prompt_for_new_path(
+                                    &this.backend.app_data_dir,
+                                    Some("recovery_report.json"),
+                                );
+                                let j = j_json.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let Ok(Ok(Some(dest))) = rx.await else { return };
+                                    let _ = this.update(cx, |app, cx| {
+                                        match app.backend.export_tab_repair_report(
+                                            &j,
+                                            &dest.to_string_lossy(),
+                                            "json",
+                                        ) {
+                                            Ok(()) => app.set_status("Exported JSON recovery report."),
+                                            Err(e) => app.set_error(e),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ))
+                        .child(modal_btn(
+                            "rep-exp-txt",
+                            "Export TXT Report…",
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                if this.block_test_file_access(cx) {
+                                    return;
+                                }
+                                let rx = cx.prompt_for_new_path(
+                                    &this.backend.app_data_dir,
+                                    Some("recovery_report.txt"),
+                                );
+                                let j = j_txt.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let Ok(Ok(Some(dest))) = rx.await else { return };
+                                    let _ = this.update(cx, |app, cx| {
+                                        match app.backend.export_tab_repair_report(
+                                            &j,
+                                            &dest.to_string_lossy(),
+                                            "text",
+                                        ) {
+                                            Ok(()) => app.set_status("Exported human-readable recovery report."),
+                                            Err(e) => app.set_error(e),
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }),
+                        ))
+                    }),
+            )
+    }
+}
+
+fn repair_status_colors(status: &str) -> (Rgba, Rgba) {
+    let s = status.to_ascii_lowercase();
+    if s.contains("full") || s.contains("ok") || s.contains("recovered") || s.contains("healthy") {
+        (Palette::ok_soft(), Palette::ok())
+    } else if s.contains("fail") || s.contains("unrecoverable") || s.contains("err") {
+        (Palette::danger_soft(), Palette::danger())
+    } else if s.contains("partial") || s.contains("warn") || s.contains("issue") {
+        (Palette::warn_soft(), Palette::warn())
+    } else {
+        (Palette::accent_soft(), Palette::accent_text())
+    }
+}
+
+fn repair_stat_pill(label: &'static str, value: String, is_bad: bool) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .px(px(6.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(if is_bad { Palette::danger_soft() } else { Palette::surface() })
+        .border_1()
+        .border_color(if is_bad { Palette::danger() } else { Palette::border() })
+        .text_size(px(10.5))
+        .child(div().text_color(Palette::muted()).child(label))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if is_bad { Palette::danger() } else { Palette::text() })
+                .child(value),
+        )
 }
 
 fn this_sheet_path(dir: &std::path::Path, fname: &str) -> PathBuf {

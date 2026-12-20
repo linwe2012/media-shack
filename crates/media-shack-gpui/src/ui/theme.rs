@@ -621,6 +621,74 @@ impl Palette {
         Self::fg_on_rgb(Self::accent_rgb())
     }
 
+    /// Brightened primary button hover fill matching Tauri `--accent-hover`.
+    pub fn accent_hover() -> Rgba {
+        let base = Self::accent_rgb();
+        let r = ((base >> 16) & 0xFF) as f32;
+        let g = ((base >> 8) & 0xFF) as f32;
+        let b = (base & 0xFF) as f32;
+        let mix = |c: f32, target: f32, ratio: f32| {
+            (c + (target - c) * ratio).clamp(0.0, 255.0).round() as u32
+        };
+        let (target, ratio) = if Self::is_light() {
+            (0.0, 0.12)
+        } else {
+            (255.0, 0.14)
+        };
+        rgb((mix(r, target, ratio) << 16) | (mix(g, target, ratio) << 8) | mix(b, target, ratio))
+    }
+
+    /// Brightened secondary button hover fill matching Tauri `btn-secondary:hover`.
+    pub fn surface_elevated_hover() -> Rgba {
+        let base = match Self::mode() {
+            MODE_LIGHT => 0xE2DFD6,
+            MODE_HIGH_CONTRAST => 0x26262C,
+            _ => 0x2F2F34,
+        };
+        if Self::is_body_translucent() {
+            let t = BG_TRANSPARENCY.load(Ordering::Relaxed) as f32 / 100.0;
+            with_alpha(base, (1.0 - t + 0.22).clamp(0.22, 1.0))
+        } else {
+            rgb(base)
+        }
+    }
+
+    pub fn compare_a() -> Rgba {
+        match Self::mode() {
+            MODE_LIGHT => rgb(0x2563EB),
+            _ => rgb(0x60A5FA),
+        }
+    }
+
+    pub fn compare_a_fg() -> Rgba {
+        match Self::mode() {
+            MODE_LIGHT => rgb(0xFFFFFF),
+            _ => rgb(0x0B1220),
+        }
+    }
+
+    pub fn compare_b() -> Rgba {
+        match Self::mode() {
+            MODE_LIGHT => rgb(0xD97706),
+            _ => rgb(0xFBBF24),
+        }
+    }
+
+    pub fn compare_b_fg() -> Rgba {
+        match Self::mode() {
+            MODE_LIGHT => rgb(0xFFFFFF),
+            _ => rgb(0x141414),
+        }
+    }
+
+    pub fn media_stage() -> Rgba {
+        rgb(0x09090B)
+    }
+
+    pub fn media_overlay_fg() -> Rgba {
+        rgb(0xF4F4F2)
+    }
+
     fn ok_rgb() -> u32 {
         match Self::mode() {
             MODE_LIGHT => 0x15803D,

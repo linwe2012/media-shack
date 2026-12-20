@@ -44,6 +44,14 @@ pub fn toolbar_control_btn(id: impl Into<ElementId>, active: bool) -> Stateful<D
         } else {
             Palette::surface_elevated()
         })
+        .hover(move |s| {
+            if active {
+                s.border_color(Palette::accent())
+            } else {
+                s.bg(Palette::surface_elevated_hover())
+                    .border_color(Palette::border_strong())
+            }
+        })
         .text_xs()
         .text_color(if active {
             Palette::accent_text()
@@ -111,7 +119,19 @@ pub fn modal_btn_when(
             .tooltip(crate::ui::app_shell::shell_tooltip(reason))
             .into_any_element();
     }
-    super::motion::PressFeedback(id, button.cursor_pointer().on_click(on_click)).into_any_element()
+    let interactive = button
+        .cursor_pointer()
+        .hover(move |s| {
+            if primary {
+                s.bg(Palette::accent_hover())
+                    .border_color(Palette::accent_hover())
+            } else {
+                s.bg(Palette::surface_elevated_hover())
+                    .border_color(Palette::border_strong())
+            }
+        })
+        .on_click(on_click);
+    super::motion::PressFeedback(id, interactive).into_any_element()
 }
 
 /// Compact icon + label pill action button used in inspector / detail headers.
@@ -295,6 +315,7 @@ pub fn empty_media_actions(
                 .rounded(px(CTRL_RADIUS_MD))
                 .cursor_pointer()
                 .bg(Palette::accent())
+                .hover(|s| s.bg(Palette::accent_hover()))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(Palette::accent_fg())
@@ -319,7 +340,7 @@ pub fn empty_media_actions(
                 .bg(Palette::surface_elevated())
                 .border_1()
                 .border_color(Palette::border_strong())
-                .hover(|s| s.bg(Palette::seg_active()))
+                .hover(|s| s.bg(Palette::surface_elevated_hover()))
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(Palette::text())

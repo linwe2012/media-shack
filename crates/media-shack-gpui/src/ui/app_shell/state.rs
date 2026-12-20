@@ -103,6 +103,16 @@ pub(in crate::ui) enum ExploreFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::ui) enum ExploreSmartFilter {
+    None,
+    Legacy,
+    Uhd,
+    HighBitrate,
+    Large,
+    Unprobed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ui) enum SortBy {
     Order,
     SizeDesc,
@@ -289,6 +299,8 @@ pub(in crate::ui) struct FilterState {
     pub(in crate::ui) dur_secs: u32,
     pub(in crate::ui) dur_lt: bool,
     pub(in crate::ui) explore_filter: ExploreFilter,
+    pub(in crate::ui) explore_smart_filter: ExploreSmartFilter,
+    pub(in crate::ui) explore_codec_bucket: Option<String>,
     pub(in crate::ui) sort_by: SortBy,
     pub(in crate::ui) last_filter_ms: f64,
     pub(in crate::ui) cached_filtered_indices: Vec<usize>,

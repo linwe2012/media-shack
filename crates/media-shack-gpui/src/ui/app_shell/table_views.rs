@@ -54,6 +54,8 @@ impl FilterState {
             dur_secs: 0,
             dur_lt: false,
             explore_filter: ExploreFilter::All,
+            explore_smart_filter: ExploreSmartFilter::None,
+            explore_codec_bucket: None,
             sort_by: SortBy::Order,
             last_filter_ms: 0.0,
             cached_filtered_indices: Vec::new(),

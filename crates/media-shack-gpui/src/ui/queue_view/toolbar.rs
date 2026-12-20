@@ -1364,11 +1364,14 @@ impl MediaShackApp {
                                         .py(px(4.0))
                                         .rounded(px(6.0))
                                         .cursor_pointer()
-                                        .bg(Palette::danger_soft())
-                                        .border_1()
-                                        .border_color(Palette::danger())
+                                        .bg(rgba(0x00000000))
                                         .text_xs()
-                                        .text_color(Palette::danger())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(Palette::muted())
+                                        .hover(|s| {
+                                            s.bg(Palette::danger_soft())
+                                                .text_color(Palette::danger())
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_dequeue_jobs_modal(remove_ids.clone(), cx);
                                         }))

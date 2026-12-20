@@ -10,6 +10,353 @@ use media_shack_core::app_service::duplicate_frames::DuplicateFrameTarget as Tar
 use media_shack_core::duplicates::{DuplicateGroup, DuplicateMember};
 use std::sync::Arc;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QualityBadgeTone {
+    Good,
+    Warn,
+    Danger,
+    Neutral,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct QualityBadge {
+    pub label: String,
+    pub tone: QualityBadgeTone,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct DuplicateQualityScore {
+    pub asset_id: String,
+    pub score: u32,
+    pub recommended: bool,
+    pub badges: Vec<QualityBadge>,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ComparisonMatrixRow {
+    pub label: &'static str,
+    pub left: String,
+    pub right: String,
+    pub winner: Option<usize>,
+}
+
+fn fmt_dup_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn fmt_dup_duration(secs: f64) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn codec_rank(codec: Option<&str>) -> u32 {
+    let c = codec.unwrap_or("").trim().to_ascii_uppercase();
+    if c.contains("AV1") || c.contains("AV01") {
+        5
+    } else if c.contains("HEVC") || c.contains("H265") || c.contains("H.265") || c.contains("HVC1")
+    {
+        4
+    } else if c.contains("PRORES") || c.contains("VP9") {
+        3
+    } else if c.contains("H264") || c.contains("H.264") || c.contains("AVC") {
+        2
+    } else if c.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+pub(super) fn score_duplicate_members(members: &[DuplicateMember]) -> Vec<DuplicateQualityScore> {
+    if members.is_empty() {
+        return Vec::new();
+    }
+    let max_pixels = members
+        .iter()
+        .map(|m| m.entry.width.unwrap_or(0) as u64 * m.entry.height.unwrap_or(0) as u64)
+        .max()
+        .unwrap_or(0);
+    let max_bitrate = members
+        .iter()
+        .filter_map(|m| m.entry.bitrate)
+        .max()
+        .unwrap_or(0);
+    let min_size = members
+        .iter()
+        .map(|m| m.entry.size_bytes)
+        .filter(|&s| s > 0)
+        .min()
+        .unwrap_or(0);
+    let max_codec = members
+        .iter()
+        .map(|m| codec_rank(m.entry.video_codec.as_deref()))
+        .max()
+        .unwrap_or(0);
+
+    let mut scores: Vec<DuplicateQualityScore> = members
+        .iter()
+        .map(|m| {
+            let e = &m.entry;
+            let pixels = e.width.unwrap_or(0) as u64 * e.height.unwrap_or(0) as u64;
+            let c_rank = codec_rank(e.video_codec.as_deref());
+            let mut pts: i32 = 30;
+            let mut badges = Vec::new();
+
+            if max_pixels > 0 && pixels > 0 {
+                let ratio = (pixels as f64 / max_pixels as f64).clamp(0.0, 1.0);
+                pts += (ratio * 30.0).round() as i32;
+                if pixels == max_pixels && members.len() > 1 {
+                    let res_lbl = match (e.width, e.height) {
+                        (Some(w), Some(h)) if h >= 2160 || w >= 3840 => "4K+".to_string(),
+                        (Some(w), Some(h)) => format!("{w}×{h}"),
+                        _ => "Highest Res".to_string(),
+                    };
+                    badges.push(QualityBadge {
+                        label: res_lbl,
+                        tone: QualityBadgeTone::Good,
+                    });
+                }
+            }
+
+            if c_rank > 0 {
+                pts += (c_rank * 4) as i32;
+                if c_rank == max_codec && c_rank >= 4 {
+                    badges.push(QualityBadge {
+                        label: e
+                            .video_codec
+                            .as_deref()
+                            .unwrap_or("Modern")
+                            .to_ascii_uppercase(),
+                        tone: QualityBadgeTone::Good,
+                    });
+                }
+            }
+
+            if max_bitrate > 0 {
+                if let Some(br) = e.bitrate {
+                    let ratio = (br as f64 / max_bitrate as f64).clamp(0.0, 1.0);
+                    pts += (ratio * 10.0).round() as i32;
+                }
+            }
+
+            match e.integrity_status.as_str() {
+                "valid" => {
+                    pts += 10;
+                    badges.push(QualityBadge {
+                        label: "Valid".to_string(),
+                        tone: QualityBadgeTone::Good,
+                    });
+                }
+                "corrupted" => {
+                    pts -= 35;
+                    badges.push(QualityBadge {
+                        label: "Corrupted".to_string(),
+                        tone: QualityBadgeTone::Danger,
+                    });
+                }
+                _ => {}
+            }
+
+            if !e.is_online {
+                pts -= 15;
+                badges.push(QualityBadge {
+                    label: "Offline".to_string(),
+                    tone: QualityBadgeTone::Warn,
+                });
+            }
+
+            if min_size > 0 && e.size_bytes == min_size && members.len() > 1 && pixels == max_pixels
+            {
+                pts += 4;
+                badges.push(QualityBadge {
+                    label: "Compact".to_string(),
+                    tone: QualityBadgeTone::Neutral,
+                });
+            }
+
+            if m.suggested_keep {
+                pts += 3;
+            }
+
+            DuplicateQualityScore {
+                asset_id: e.asset_id.clone(),
+                score: pts.clamp(0, 100) as u32,
+                recommended: false,
+                badges,
+            }
+        })
+        .collect();
+
+    if let Some((best_idx, _)) = scores
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, s)| (s.score, members[*idx].suggested_keep))
+    {
+        scores[best_idx].recommended = true;
+    }
+
+    scores
+}
+
+pub(super) fn build_comparison_matrix(
+    a: &DuplicateMember,
+    b: &DuplicateMember,
+) -> Vec<ComparisonMatrixRow> {
+    let ea = &a.entry;
+    let eb = &b.entry;
+    let mut rows = Vec::new();
+
+    let res_str = |w: Option<u32>, h: Option<u32>| match (w, h) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => format!("{w}×{h}"),
+        _ => "—".to_string(),
+    };
+    let px_a = ea.width.unwrap_or(0) as u64 * ea.height.unwrap_or(0) as u64;
+    let px_b = eb.width.unwrap_or(0) as u64 * eb.height.unwrap_or(0) as u64;
+    rows.push(ComparisonMatrixRow {
+        label: "Resolution",
+        left: res_str(ea.width, ea.height),
+        right: res_str(eb.width, eb.height),
+        winner: if px_a > px_b {
+            Some(0)
+        } else if px_b > px_a {
+            Some(1)
+        } else {
+            None
+        },
+    });
+
+    let ca = codec_rank(ea.video_codec.as_deref());
+    let cb = codec_rank(eb.video_codec.as_deref());
+    rows.push(ComparisonMatrixRow {
+        label: "Video Codec",
+        left: ea.video_codec.clone().unwrap_or_else(|| "—".to_string()),
+        right: eb.video_codec.clone().unwrap_or_else(|| "—".to_string()),
+        winner: if ca > cb {
+            Some(0)
+        } else if cb > ca {
+            Some(1)
+        } else {
+            None
+        },
+    });
+
+    if ea.audio_codec.is_some() || eb.audio_codec.is_some() {
+        rows.push(ComparisonMatrixRow {
+            label: "Audio Codec",
+            left: ea.audio_codec.clone().unwrap_or_else(|| "—".to_string()),
+            right: eb.audio_codec.clone().unwrap_or_else(|| "—".to_string()),
+            winner: None,
+        });
+    }
+
+    let br_str = |br: Option<u64>| match br {
+        Some(v) if v >= 1_000_000 => format!("{:.1} Mbps", v as f64 / 1_000_000.0),
+        Some(v) if v >= 1_000 => format!("{} kbps", v / 1_000),
+        Some(v) if v > 0 => format!("{v} bps"),
+        _ => "—".to_string(),
+    };
+    rows.push(ComparisonMatrixRow {
+        label: "Bitrate",
+        left: br_str(ea.bitrate),
+        right: br_str(eb.bitrate),
+        winner: match (ea.bitrate, eb.bitrate) {
+            (Some(va), Some(vb)) if va > vb => Some(0),
+            (Some(va), Some(vb)) if vb > va => Some(1),
+            _ => None,
+        },
+    });
+
+    if ea.fps.is_some() || eb.fps.is_some() {
+        let fps_str = |f: Option<f64>| f.map(|v| format!("{v:.2} fps")).unwrap_or_else(|| "—".into());
+        rows.push(ComparisonMatrixRow {
+            label: "Frame Rate",
+            left: fps_str(ea.fps),
+            right: fps_str(eb.fps),
+            winner: match (ea.fps, eb.fps) {
+                (Some(fa), Some(fb)) if fa > fb + 0.5 => Some(0),
+                (Some(fa), Some(fb)) if fb > fa + 0.5 => Some(1),
+                _ => None,
+            },
+        });
+    }
+
+    if ea.duration_secs.is_some() || eb.duration_secs.is_some() {
+        rows.push(ComparisonMatrixRow {
+            label: "Duration",
+            left: ea.duration_secs.map(fmt_dup_duration).unwrap_or_else(|| "—".into()),
+            right: eb.duration_secs.map(fmt_dup_duration).unwrap_or_else(|| "—".into()),
+            winner: None,
+        });
+    }
+
+    rows.push(ComparisonMatrixRow {
+        label: "File Size",
+        left: fmt_dup_bytes(ea.size_bytes),
+        right: fmt_dup_bytes(eb.size_bytes),
+        winner: if ea.size_bytes > 0 && eb.size_bytes > 0 && ea.size_bytes != eb.size_bytes {
+            if ea.size_bytes < eb.size_bytes {
+                Some(0)
+            } else {
+                Some(1)
+            }
+        } else {
+            None
+        },
+    });
+
+    let int_rank = |s: &str| match s {
+        "valid" => 2,
+        "corrupted" => 0,
+        _ => 1,
+    };
+    let ia = int_rank(&ea.integrity_status);
+    let ib = int_rank(&eb.integrity_status);
+    rows.push(ComparisonMatrixRow {
+        label: "Integrity",
+        left: ea.integrity_status.clone(),
+        right: eb.integrity_status.clone(),
+        winner: if ia > ib {
+            Some(0)
+        } else if ib > ia {
+            Some(1)
+        } else {
+            None
+        },
+    });
+
+    rows.push(ComparisonMatrixRow {
+        label: "Availability",
+        left: if ea.is_online { "Online".into() } else { "Offline".into() },
+        right: if eb.is_online { "Online".into() } else { "Offline".into() },
+        winner: match (ea.is_online, eb.is_online) {
+            (true, false) => Some(0),
+            (false, true) => Some(1),
+            _ => None,
+        },
+    });
+
+    rows
+}
+
 struct Request {
     version: u64,
     targets: [Target; 2],
@@ -320,6 +667,7 @@ impl MediaShackApp {
             if let Some(error) = &view.error {
                 panel = panel.child(div().text_color(Palette::text()).child(error.clone()));
             }
+            let matrix = build_comparison_matrix(members[0], members[1]);
             panel = panel.child(div().flex().gap(px(6.0)).children(
                 members.into_iter().enumerate().map(|(side, m)| {
                     div()
@@ -343,6 +691,68 @@ impl MediaShackApp {
                         })
                 }),
             ));
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(Palette::canvas())
+                    .border_1()
+                    .border_color(Palette::border())
+                    .text_xs()
+                    .children(matrix.into_iter().map(|row| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .py(px(2.0))
+                            .border_b_1()
+                            .border_color(Palette::border())
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .flex_shrink_0()
+                                    .text_color(Palette::muted())
+                                    .child(row.label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(if row.winner == Some(0) {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if row.winner == Some(0) {
+                                        Palette::ok()
+                                    } else {
+                                        Palette::text()
+                                    })
+                                    .child(row.left),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(if row.winner == Some(1) {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if row.winner == Some(1) {
+                                        Palette::ok()
+                                    } else {
+                                        Palette::text()
+                                    })
+                                    .child(row.right),
+                            )
+                    })),
+            );
         }
         Some(panel.into_any_element())
     }
