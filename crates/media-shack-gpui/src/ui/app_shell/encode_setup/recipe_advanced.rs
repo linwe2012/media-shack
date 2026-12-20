@@ -56,7 +56,6 @@ impl MediaShackApp {
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(5.0))
-                            .cursor_pointer()
                             .bg(Palette::surface())
                             .border_1()
                             .border_color(Palette::border())
@@ -95,7 +94,6 @@ impl MediaShackApp {
                                 .px(px(7.0))
                                 .py(px(3.0))
                                 .rounded(px(6.0))
-                                .cursor_pointer()
                                 .text_xs()
                                 .bg(if on {
                                     Palette::accent_soft()
@@ -145,7 +143,6 @@ impl MediaShackApp {
                                                     .text_color(Palette::accent_fg())
                                                     .text_xs()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.transcode.confirm_delete_preset_id = None;
@@ -171,7 +168,6 @@ impl MediaShackApp {
                                                     .id(SharedString::from(format!(
                                                         "del-pr-cancel-{pid_del}"
                                                     )))
-                                                    .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.transcode.confirm_delete_preset_id = None;
@@ -187,7 +183,6 @@ impl MediaShackApp {
                                     } else {
                                         div()
                                             .id(SharedString::from(format!("del-pr-{pid_del}")))
-                                            .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.transcode.confirm_delete_preset_id =
@@ -310,7 +305,7 @@ impl MediaShackApp {
                             Palette::text()
                         })
                         .when(!disabled, |el| {
-                            el.cursor_pointer()
+                            el
                                 .hover(|s| s.bg(Palette::hover_bg()))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
@@ -416,7 +411,7 @@ impl MediaShackApp {
                                     .pt(px(2.0))
                                     .when(pre_denoise_active, |el| el.opacity(0.65))
                                     .when(!pre_denoise_active, |el| {
-                                        el.cursor_pointer().on_click(cx.listener(
+                                        el.on_click(cx.listener(
                                             move |this, _, _, cx| {
                                                 this.mutate_active_tab_async(false, cx, |next| {
                                                     next.recipe.film_grain_denoise =
@@ -769,7 +764,6 @@ impl MediaShackApp {
                             .justify_between()
                             .gap(px(10.0))
                             .pt(px(2.0))
-                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_active_tab_async(false, cx, |next| {
                                     next.recipe.ten_bit = !next.recipe.ten_bit;
@@ -835,7 +829,6 @@ impl MediaShackApp {
                             .justify_between()
                             .gap(px(10.0))
                             .pt(px(2.0))
-                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_active_tab_async(false, cx, |next| {
                                     next.recipe.tolerant_decode = !next.recipe.tolerant_decode;
@@ -921,7 +914,6 @@ impl MediaShackApp {
                                     row.child(
                                         div()
                                             .id("btn-clr-custom-flags")
-                                            .cursor_pointer()
                                             .text_color(Palette::accent_text())
                                             .on_click(cx.listener(
                                                 move |this, _, window, cx| {
@@ -962,7 +954,6 @@ impl MediaShackApp {
                                         .px(px(6.0))
                                         .py(px(2.0))
                                         .rounded(px(5.0))
-                                        .cursor_pointer()
                                         .text_xs()
                                         .bg(if on {
                                             Palette::accent_soft()
@@ -1015,7 +1006,6 @@ impl MediaShackApp {
                                     .w_full()
                                     .px(px(9.0))
                                     .rounded(px(7.0))
-                                    .cursor_pointer()
                                     .bg(Palette::surface())
                                     .border_1()
                                     .border_color(if custom_flags_open {
@@ -1072,7 +1062,6 @@ impl MediaShackApp {
                                                 .px(px(8.0))
                                                 .py(px(5.0))
                                                 .rounded(px(6.0))
-                                                .cursor_pointer()
                                                 .text_xs()
                                                 .bg(if on { Palette::hover_bg() } else { rgba(0x00000000) })
                                                 .hover(|s| s.bg(Palette::hover_bg()))
@@ -1167,7 +1156,6 @@ impl MediaShackApp {
                             .justify_between()
                             .gap(px(10.0))
                             .pt(px(2.0))
-                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_active_tab_async(false, cx, |next| {
                                     next.recipe.compat_overrides.force_override_gates =
@@ -1207,7 +1195,6 @@ impl MediaShackApp {
                             .justify_between()
                             .gap(px(10.0))
                             .pt(px(2.0))
-                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_active_tab_async(false, cx, |next| {
                                     next.recipe.compat_overrides.allow_deinterlace =
@@ -1247,7 +1234,6 @@ impl MediaShackApp {
                             .justify_between()
                             .gap(px(10.0))
                             .pt(px(2.0))
-                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_active_tab_async(false, cx, |next| {
                                     next.recipe.compat_overrides.allow_pix_fmt_convert =
@@ -1313,7 +1299,6 @@ impl MediaShackApp {
                                                 .rounded(px(5.0))
                                                 .flex()
                                                 .justify_center()
-                                                .cursor_pointer()
                                                 .text_xs()
                                                 .bg(if on {
                                                     Palette::seg_active()
@@ -1350,7 +1335,6 @@ impl MediaShackApp {
                                 .justify_between()
                                 .gap(px(10.0))
                                 .pt(px(2.0))
-                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
                                         next.recipe.compat_overrides.allow_mp4_audio_aac_fallback =
@@ -1379,7 +1363,6 @@ impl MediaShackApp {
                                 .justify_between()
                                 .gap(px(10.0))
                                 .pt(px(2.0))
-                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
                                         next.recipe.compat_overrides.allow_mp4_sub_mov_text_fallback =
@@ -1408,7 +1391,6 @@ impl MediaShackApp {
                                 .justify_between()
                                 .gap(px(10.0))
                                 .pt(px(2.0))
-                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
                                         next.recipe.compat_overrides.omit_incompatible_tracks =

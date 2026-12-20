@@ -730,7 +730,7 @@
     font-weight: 500;
     padding: 2px 6px;
     border-radius: 5px;
-    cursor: pointer;
+    cursor: default;
     flex-shrink: 0;
     transition:
       background-color var(--motion-press, 150ms) var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1)),

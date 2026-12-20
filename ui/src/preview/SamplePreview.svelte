@@ -181,7 +181,7 @@
       <input id="cmp-seek" type="range" min="0" max={ready.duration_secs} step="0.2" value={seek} aria-label="Compare at timestamp" oninput={(e) => updateSeek(e.currentTarget.valueAsNumber)} style="flex:1;min-width:120px;" />
       <button id="cmp-zoom" class="btn btn-sm" type="button" onclick={toggleZoom}>{zoom ? 'Fit' : '100%'}</button>
       <button id="cmp-frames" class="btn btn-sm" type="button" onclick={loadFrames}>Exact frames</button>
-      <label class="inline-row" style="gap:4px;font-size:12px;cursor:pointer;">
+      <label class="inline-row" style="gap:4px;font-size:12px;cursor: default;">
         <input type="checkbox" id="cmp-delta-chk" checked={showDelta} onchange={(e) => toggleDelta(e.currentTarget.checked)} /> Show Delta
       </label>
       <select id="cmp-delta-gain" class:hidden={!showDelta} style="width:74px;font-size:11px;" aria-label="Delta amplification" value={gain} onchange={(event) => {

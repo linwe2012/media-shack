@@ -177,7 +177,6 @@ impl Render for MediaSlider {
             .h(px(container_h))
             .flex()
             .items_center()
-            .cursor_pointer()
             .track_focus(&focus_handle)
             .on_mouse_down(
                 MouseButton::Left,

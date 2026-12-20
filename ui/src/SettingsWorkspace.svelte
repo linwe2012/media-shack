@@ -609,7 +609,7 @@
     >
       {#snippet titleContent()}
         <div class="inline-row" style="gap:6px;">
-          <label for="st-dev-sandbox-mode" class="settings-card-title" style="cursor:pointer;">Sandbox Mode</label>
+          <label for="st-dev-sandbox-mode" class="settings-card-title" style="cursor: default;">Sandbox Mode</label>
           <span class="badge" class:badge-active={settingsView.devSandboxEnabled} class:badge-warn={!settingsView.devSandboxEnabled}>Dev Only</span>
         </div>
       {/snippet}
@@ -1465,7 +1465,7 @@
           </div>
           <div class="settings-status-right settings-cache-actions">
             {#if cat.enabled !== null}
-              <label class="inline-row" style="gap:6px;cursor:pointer;" title={`Enable or disable caching for ${cat.label}`}>
+              <label class="inline-row" style="gap:6px;cursor: default;" title={`Enable or disable caching for ${cat.label}`}>
                 <span class="muted" style="font-size:11px;">{cat.enabled ? 'Cache' : 'Off'}</span>
                 <input
                   type="checkbox"
@@ -1816,7 +1816,7 @@
     color: var(--muted, var(--text-muted));
     font-size: 11.5px;
     font-weight: 500;
-    cursor: pointer;
+    cursor: default;
     transition:
       background-color var(--motion-press, 150ms) var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1)),
       color var(--motion-press, 150ms) var(--motion-ease, cubic-bezier(0.22, 1, 0.36, 1)),

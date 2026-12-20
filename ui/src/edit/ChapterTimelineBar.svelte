@@ -236,7 +236,7 @@
     background: color-mix(in srgb, var(--text) 8%, var(--surface));
     color: var(--text);
     box-shadow: inset -1px 0 0 color-mix(in srgb, var(--border-strong, var(--border)) 90%, transparent);
-    cursor: pointer;
+    cursor: default;
     display: flex;
     align-items: center;
     justify-content: center;

@@ -49,7 +49,6 @@ impl MediaShackApp {
                     .items_center()
                     .justify_between()
                     .p(px(12.0))
-                    .cursor_pointer()
                     .hover(|s| s.bg(Palette::hover_bg()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.transcode.setup_command_open = !this.transcode.setup_command_open;
@@ -139,7 +138,6 @@ impl MediaShackApp {
                                         .px(px(7.0))
                                         .py(px(2.0))
                                         .rounded(px(5.0))
-                                        .cursor_pointer()
                                         .bg(Palette::surface())
                                         .border_1()
                                         .border_color(Palette::border())
@@ -217,7 +215,6 @@ impl MediaShackApp {
                     .items_center()
                     .justify_between()
                     .p(px(12.0))
-                    .cursor_pointer()
                     .hover(|s| s.bg(Palette::hover_bg()))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.transcode.setup_advanced_open = !this.transcode.setup_advanced_open;
@@ -373,7 +370,6 @@ impl MediaShackApp {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(10.0))
-                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
                                         next.recursive_import = !next.recursive_import;
@@ -398,7 +394,6 @@ impl MediaShackApp {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(10.0))
-                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
                                         next.keep_awake = !next.keep_awake;
@@ -423,7 +418,6 @@ impl MediaShackApp {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(10.0))
-                                .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
                                         next.full_decode_verify = !next.full_decode_verify;

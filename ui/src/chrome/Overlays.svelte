@@ -300,7 +300,7 @@
               <div class="replace-warn-pref" style="display:flex;flex-direction:column;gap:8px;">
                 <label
                   class="inline-row"
-                  style="gap:8px;font-size:12px;cursor:pointer;"
+                  style="gap:8px;font-size:12px;cursor: default;"
                   title={rl.lockedPermanentDelete ? "OS Trash is unavailable on this share" : rl.trashSupported ? "When unchecked, moves the original file to OS Trash instead of deleting it permanently" : "When unchecked, keeps a backup of the original instead of deleting it"}
                 >
                   <input

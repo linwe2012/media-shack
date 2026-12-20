@@ -127,7 +127,7 @@
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--muted);
-  cursor: pointer;
+  cursor: default;
   font-weight: 500;
 }
 
@@ -221,14 +221,14 @@
   width: 100%;
   margin: 0;
   background: transparent;
-  cursor: pointer;
+  cursor: default;
   z-index: 2;
 }
 
 /* Clickable Telemetry KPIs, Metric Toggle & File Compression Distribution */
 .qp-tel-kpi-btn {
   text-align: left;
-  cursor: pointer;
+  cursor: default;
   font: inherit;
   color: inherit;
   transition: border-color 120ms ease, background-color 120ms ease;
@@ -279,7 +279,7 @@
 
 .qp-metric-btn {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   padding: 2px 7px;
   border-radius: 4px;
   font-size: 10.5px;
@@ -435,7 +435,7 @@
   color: var(--muted);
   font-size: 10.5px;
   font-family: var(--mono, monospace);
-  cursor: pointer;
+  cursor: default;
 }
 
 .out-chip-btn:hover,
@@ -623,7 +623,7 @@
   background: var(--surface-2);
   color: var(--muted);
   font-size: 10.5px;
-  cursor: pointer;
+  cursor: default;
   transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
@@ -652,7 +652,7 @@
   color: var(--text);
   font-size: 11.5px;
   font-weight: 550;
-  cursor: pointer;
+  cursor: default;
   transition: background 120ms ease, border-color 120ms ease;
 }
 
@@ -825,7 +825,7 @@
 }
 
 .stats-bar-row.is-clickable {
-  cursor: pointer;
+  cursor: default;
   padding: 3px 5px;
   margin: -3px -5px;
   border-radius: 6px;
@@ -875,7 +875,7 @@
 }
 
 .dual-progress-card.is-clickable {
-  cursor: pointer;
+  cursor: default;
   transition: background 120ms ease, border-color 120ms ease;
 }
 
@@ -1568,7 +1568,7 @@
 
 .fr-rule-pill-flip {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   padding: 2px 6px;
   border-radius: 5px;
   font-size: 10.5px;
@@ -1608,7 +1608,7 @@
 
 .fr-rule-pill-del {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   width: 16px;
   height: 16px;
   border-radius: 50%;
@@ -1654,7 +1654,7 @@
   background: var(--surface-2);
   color: var(--text);
   text-align: left;
-  cursor: pointer;
+  cursor: default;
   transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
 }
 

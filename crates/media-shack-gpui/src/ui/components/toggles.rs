@@ -66,7 +66,6 @@ pub fn switch_row(id: &'static str, label: &'static str, on: bool, enabled: bool
         .rounded(px(6.0))
         .when(enabled, |el| {
             el.tab_index(0)
-                .cursor_pointer()
                 .hover(|s| s.bg(Palette::hover_bg()))
                 .focus_visible(|s| s.shadow(Palette::focus_ring()))
         })
@@ -91,7 +90,6 @@ pub fn checkbox(
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
         .border_1()
         .border_color(if checked {
             Palette::accent()
@@ -128,7 +126,6 @@ pub fn choice_pill(
         .px(px(10.0))
         .py(px(4.0))
         .rounded(px(CTRL_BAR_INNER_RADIUS))
-        .cursor_pointer()
         .text_xs()
         .font_weight(if active {
             FontWeight::MEDIUM
@@ -164,7 +161,6 @@ pub fn toggle_chip(
         .px(px(8.0))
         .py(px(4.0))
         .rounded(px(6.0))
-        .cursor_pointer()
         .text_xs()
         .bg(if on {
             Palette::accent_soft()
@@ -220,7 +216,6 @@ pub fn sidebar_multi_select_row(
         .py(px(7.0))
         .rounded(px(7.0))
         .border_1()
-        .cursor_pointer()
         .bg(if active {
             Palette::accent_soft()
         } else {
@@ -318,7 +313,6 @@ pub fn sidebar_multi_select_chip(
         .py(px(5.0))
         .rounded(px(6.0))
         .border_1()
-        .cursor_pointer()
         .bg(if active {
             Palette::accent_soft()
         } else {

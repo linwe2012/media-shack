@@ -165,7 +165,6 @@ impl MediaShackApp {
                                                                     .px(px(5.0))
                                                                     .py(px(1.5))
                                                                     .rounded(px(5.0))
-                                                                    .cursor_pointer()
                                                                     .text_color(Palette::accent_text())
                                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                                         this.organize_ui.similarity_pct = 88.0;
@@ -284,7 +283,6 @@ impl MediaShackApp {
                                                                                         .px(px(5.0))
                                                                                         .py(px(1.5))
                                                                                         .rounded(px(5.0))
-                                                                                        .cursor_pointer()
                                                                                         .text_color(Palette::accent_text())
                                                                                         .on_click(cx.listener(|this, _, _, cx| {
                                                                                             this.organize_ui.similario_settings.duration_tolerance_pct = 20.0;
@@ -947,7 +945,6 @@ impl MediaShackApp {
                                 .w_full()
                                 .gap(px(8.0))
                                 .py(px(2.0))
-                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let next = !this.settings.ui_settings.faces_enabled;
                                     this.set_faces_enabled(next, cx);
@@ -1229,7 +1226,6 @@ impl MediaShackApp {
                 .gap(px(5.0))
                 .py(px(7.0))
                 .rounded(px(8.0))
-                .cursor_pointer()
                 .bg(Palette::surface_elevated())
                 .border_1()
                 .border_color(Palette::border())
@@ -1290,7 +1286,6 @@ impl MediaShackApp {
                                     .px(px(7.0))
                                     .py(px(2.0))
                                     .rounded_full()
-                                    .cursor_pointer()
                                     .bg(Palette::accent_soft())
                                     .text_xs()
                                     .text_color(Palette::accent_text())

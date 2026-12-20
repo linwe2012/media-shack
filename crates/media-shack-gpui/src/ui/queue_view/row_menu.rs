@@ -399,7 +399,7 @@ impl MediaShackApp {
                     } else {
                         let j_act = job.clone();
                         let act_id = id.clone();
-                        el.cursor_pointer()
+                        el
                             .hover(move |s| {
                                 s.bg(if danger {
                                     Palette::danger_soft()

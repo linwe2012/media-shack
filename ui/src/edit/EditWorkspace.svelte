@@ -1990,7 +1990,7 @@
   .edit-clip-pick {
     width: 100%;
     text-align: left;
-    cursor: pointer;
+    cursor: default;
     color: inherit;
     font: inherit;
   }
@@ -2013,7 +2013,7 @@
     border: none;
     padding: 0;
     color: inherit;
-    cursor: pointer;
+    cursor: default;
   }
 
   .edit-preflight-summary {

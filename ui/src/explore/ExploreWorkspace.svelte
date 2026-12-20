@@ -726,7 +726,7 @@
     font-size: 11.5px;
     font-weight: 600;
     color: var(--accent-text, var(--accent));
-    cursor: pointer;
+    cursor: default;
   }
 
   .exp-clear-link:hover {
@@ -748,7 +748,7 @@
     min-width: 8px;
     border: none;
     padding: 0;
-    cursor: pointer;
+    cursor: default;
     position: relative;
   }
 
@@ -796,7 +796,7 @@
     color: var(--muted);
     font-size: 11px;
     font-weight: 500;
-    cursor: pointer;
+    cursor: default;
   }
 
   .exp-legend-item:hover {
@@ -846,7 +846,7 @@
     color: var(--muted);
     font-size: 11px;
     font-weight: 550;
-    cursor: pointer;
+    cursor: default;
   }
 
   .exp-smart-chip:hover {

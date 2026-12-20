@@ -59,7 +59,7 @@
   border: none;
   background: transparent;
   color: var(--muted);
-  cursor: pointer;
+  cursor: default;
   flex-shrink: 0;
 }
 
@@ -84,7 +84,7 @@
   color: var(--muted);
   font-size: 10.5px;
   font-weight: 500;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -117,7 +117,7 @@
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   transition: background 120ms ease, border-color 120ms ease;
 }
@@ -257,7 +257,7 @@
   color: var(--muted);
   font-size: 12px;
   line-height: 1;
-  cursor: pointer;
+  cursor: default;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -444,7 +444,7 @@
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--muted);
-  cursor: pointer;
+  cursor: default;
   transition: background 120ms ease, color 120ms ease;
 }
 
@@ -465,7 +465,7 @@
   border-radius: 12px;
   border: 1px solid var(--border);
   background: var(--surface);
-  cursor: pointer;
+  cursor: default;
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
@@ -527,7 +527,7 @@
   color: var(--muted);
   font-size: 11px;
   font-weight: 550;
-  cursor: pointer;
+  cursor: default;
 }
 
 .triage-btn:hover {
@@ -593,7 +593,7 @@
   border: 1px solid var(--border);
   background: var(--surface);
   padding: 13px 15px;
-  cursor: pointer;
+  cursor: default;
   transition: border-color 140ms ease;
 }
 
@@ -697,7 +697,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
-  cursor: pointer;
+  cursor: default;
   transition: background 120ms ease, color 120ms ease;
 }
 
@@ -816,7 +816,7 @@
   color: var(--accent-text);
   font-size: 11px;
   font-weight: 600;
-  cursor: pointer;
+  cursor: default;
   padding: 0;
 }
 
@@ -832,7 +832,7 @@
   color: var(--accent-text);
   font-size: 11px;
   font-weight: 600;
-  cursor: pointer;
+  cursor: default;
 }
 
 .accent-pill-btn:disabled {
@@ -873,7 +873,7 @@
   color: var(--muted);
   font-size: 11.5px;
   font-weight: 550;
-  cursor: pointer;
+  cursor: default;
 }
 
 .seg-btn.active {
@@ -902,7 +902,7 @@
   font-size: 13px;
   font-weight: 600;
   line-height: 1;
-  cursor: pointer;
+  cursor: default;
 }
 
 .crf-step-btn:hover:not(:disabled) {
@@ -932,7 +932,7 @@
 .crf-range-full {
   width: 100%;
   accent-color: var(--accent-solid);
-  cursor: pointer;
+  cursor: default;
 }
 
 .crf-hints {
@@ -998,7 +998,7 @@
   align-items: center;
   justify-content: space-between;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
 }
 
 .accordion-btn[aria-expanded="true"] .acc-chev {
@@ -1060,7 +1060,7 @@
   color: var(--text);
   font-size: 12px;
   font-weight: 550;
-  cursor: pointer;
+  cursor: default;
   transition: border-color 120ms ease, background 120ms ease;
 }
 
@@ -1312,7 +1312,7 @@
   font-size: 11px;
   font-weight: 600;
   line-height: 1.4;
-  cursor: pointer;
+  cursor: default;
 }
 
 .toast-copy-btn:hover,
@@ -1442,7 +1442,7 @@
   font-weight: 500;
   /* Fit available labels before showing scroll chevrons at the 132px floor. */
   flex-shrink: 1;
-  cursor: pointer;
+  cursor: default;
   -webkit-app-region: no-drag;
   transition: background 120ms ease, color 120ms ease;
 }
@@ -1503,7 +1503,7 @@
   border: none;
   color: inherit;
   font: inherit;
-  cursor: pointer;
+  cursor: default;
   padding: 0 8px 0 11px;
   flex: 1;
   min-width: 0;
@@ -1561,7 +1561,7 @@
   color: var(--accent-text);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
-  cursor: pointer;
+  cursor: default;
   -webkit-app-region: no-drag;
   transition: border-color 120ms ease, filter 120ms ease;
 }
@@ -1602,7 +1602,7 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  cursor: pointer;
+  cursor: default;
   opacity: 0;
   transition: opacity 100ms ease, background 100ms ease, color 100ms ease;
 }
@@ -1623,7 +1623,7 @@
 }
 
 .btn.btn-tab-add {
-  cursor: pointer;
+  cursor: default;
   width: 28px;
   height: 28px;
   padding: 0;

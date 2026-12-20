@@ -1578,7 +1578,6 @@ impl MediaShackApp {
                     .child(
                         div()
                             .id("edit-dismiss-err")
-                            .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.edit_ui.op_error = None;
                                 cx.notify();
@@ -1800,7 +1799,6 @@ impl MediaShackApp {
                                     .flex()
                                     .items_center()
                                     .overflow_hidden()
-                                    .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.edit_ui.merge_selected_idx =
                                             if this.edit_ui.merge_selected_idx == Some(si) {
@@ -2076,7 +2074,7 @@ impl MediaShackApp {
                                             .border_1()
                                             .border_color(Palette::border())
                                             .when(can_up, |d| {
-                                                d.cursor_pointer()
+                                                d
                                                     .hover(|s| s.bg(Palette::hover_bg()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.ensure_edit_order_synced();
@@ -2116,7 +2114,7 @@ impl MediaShackApp {
                                             .border_1()
                                             .border_color(Palette::border())
                                             .when(can_down, |d| {
-                                                d.cursor_pointer()
+                                                d
                                                     .hover(|s| s.bg(Palette::hover_bg()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.ensure_edit_order_synced();
@@ -3050,7 +3048,7 @@ impl MediaShackApp {
                                                             .items_center()
                                                             .overflow_hidden()
                                                             .when(ci_copy.is_some(), |el| {
-                                                                el.cursor_pointer().on_click(
+                                                                el.on_click(
                                                                     cx.listener(
                                                                         move |this, _, _, cx| {
                                                                             this.edit_ui
@@ -3359,7 +3357,6 @@ impl MediaShackApp {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .cursor_pointer()
                                         .hover(|s| s.bg(Palette::hover_bg()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if idx < this.edit_ui.chapters_draft.len() {

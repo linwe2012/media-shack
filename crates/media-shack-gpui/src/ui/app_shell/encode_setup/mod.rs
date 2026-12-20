@@ -27,7 +27,6 @@ pub(super) fn setup_help_btn(
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
         .text_xs()
         .bg(if open {
             Palette::accent_soft()

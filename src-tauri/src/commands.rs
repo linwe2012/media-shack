@@ -201,6 +201,14 @@ pub fn rename_queue_tab(
 }
 
 #[tauri::command]
+pub fn reorder_queue_tabs(
+    state: State<'_, AppState>,
+    ordered_queue_ids: Vec<String>,
+) -> Result<(), String> {
+    state.service.reorder_queue_tabs(&ordered_queue_ids)
+}
+
+#[tauri::command]
 pub fn delete_queue_tab(state: State<'_, AppState>, queue_id: String) -> Result<(), String> {
     state.service.delete_queue_tab(&queue_id)
 }

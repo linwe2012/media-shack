@@ -77,7 +77,6 @@ impl MediaShackApp {
                                         .w(px(16.0))
                                         .h(px(16.0))
                                         .rounded(px(4.0))
-                                        .cursor_pointer()
                                         .hover(|s| s.bg(Palette::surface_elevated()))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !this.lineage_expanded_tabs.remove(&qid_btn) {
@@ -128,7 +127,6 @@ impl MediaShackApp {
                             .child(
                                 div()
                                     .id("btn-lineage-summary")
-                                    .cursor_pointer()
                                     .text_color(Palette::muted())
                                     .hover(|s| s.text_color(Palette::text()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -150,7 +148,6 @@ impl MediaShackApp {
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(6.0))
-                            .cursor_pointer()
                             .bg(if self.is_rescanning {
                                 Palette::accent_soft()
                             } else {
@@ -269,7 +266,6 @@ impl MediaShackApp {
                                                     .w(px(20.0))
                                                     .h(px(20.0))
                                                     .rounded(px(4.0))
-                                                    .cursor_pointer()
                                                     .hover(|s| s.bg(Palette::surface_elevated()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if this.is_rescanning {
@@ -314,7 +310,6 @@ impl MediaShackApp {
                                                         .hover(|s| s.bg(Palette::danger_soft()))
                                                 })
                                                 .rounded(px(4.0))
-                                                .cursor_pointer()
                                                 .tooltip(shell_tooltip(if is_armed {
                                                     "Click again to remove from tab (keeps files on disk)"
                                                 } else {
@@ -564,7 +559,6 @@ impl MediaShackApp {
                                                 .h(px(30.0))
                                                 .px(px(10.0))
                                                 .rounded(px(8.0))
-                                                .cursor_pointer()
                                                 .bg(Palette::surface())
                                                 .border_1()
                                                 .border_color(Palette::border())
@@ -686,7 +680,6 @@ impl MediaShackApp {
                                                         .h(px(22.0))
                                                         .px(px(7.0))
                                                         .rounded(px(5.0))
-                                                        .cursor_pointer()
                                                         .hover(|s| s.bg(Palette::hover_bg()))
                                                         .bg(Palette::surface_elevated())
                                                         .border_1()
@@ -738,7 +731,6 @@ impl MediaShackApp {
                                                             .hover(|s| s.bg(Palette::danger_soft()))
                                                     })
                                                     .rounded(px(5.0))
-                                                    .cursor_pointer()
                                                     .tooltip(shell_tooltip(if is_armed {
                                                         "Click again to remove from tab (keeps files on disk)"
                                                     } else {

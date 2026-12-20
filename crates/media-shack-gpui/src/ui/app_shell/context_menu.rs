@@ -479,7 +479,7 @@ impl MediaShackApp {
             return item.opacity(0.55).cursor_default().into_any_element();
         }
         let background = if danger { Palette::danger_soft() } else { Palette::hover_bg() };
-        item.cursor_pointer()
+        item
             .bg(if active { background } else { rgba(0x00000000) })
             .hover(move |s| s.bg(background))
             .on_click(cx.listener(move |this, _, window, cx| {

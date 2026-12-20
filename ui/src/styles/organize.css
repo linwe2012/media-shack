@@ -67,7 +67,7 @@
   font-size: 12px;
   font-weight: 550;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
   transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
@@ -143,7 +143,7 @@
   border-radius: 6px;
   background: transparent;
   color: var(--muted);
-  cursor: pointer;
+  cursor: default;
   flex-shrink: 0;
   transition: background 120ms ease, color 120ms ease;
 }
@@ -247,7 +247,7 @@
   border: none;
   border-bottom: 1px solid var(--border);
   background: transparent;
-  cursor: pointer;
+  cursor: default;
   transition: background-color 120ms ease;
 }
 
@@ -417,7 +417,7 @@
   border: none;
   background: transparent;
   color: inherit;
-  cursor: pointer;
+  cursor: default;
   font-size: 12px;
   line-height: 1;
   padding: 0 1px;
@@ -516,7 +516,7 @@
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
-  cursor: pointer;
+  cursor: default;
   transition: transform 120ms ease, background 120ms ease;
 }
 
@@ -544,7 +544,7 @@
   height: 26px;
   padding: 0 8px 0 4px;
   border-radius: 7px;
-  cursor: pointer;
+  cursor: default;
   font-size: 11px;
   color: var(--muted);
   transition: background 120ms ease, color 120ms ease;
@@ -570,7 +570,7 @@
   border: 1px solid var(--border-strong);
   border-radius: 5px;
   background: transparent;
-  cursor: pointer;
+  cursor: default;
 }
 
 .settings-color-picker-pill input[type="color"]::-webkit-color-swatch-wrapper {
@@ -602,7 +602,7 @@ select.full-input,
   font-size: 12px;
   font-weight: 500;
   line-height: 1.2;
-  cursor: pointer;
+  cursor: default;
   box-shadow: none;
 }
 
@@ -650,7 +650,7 @@ input[type="checkbox"].switch-chk {
   background-repeat: no-repeat;
   background-position: left 1px center;
   background-size: 16px 16px;
-  cursor: pointer;
+  cursor: default;
   flex-shrink: 0;
   transition: background-color 150ms ease, border-color 150ms ease, background-position 150ms ease, box-shadow 150ms ease;
 }
@@ -697,7 +697,7 @@ input[type="checkbox"]:not(.switch-chk) {
   border-radius: 5px;
   border: 1.5px solid color-mix(in srgb, var(--text) 34%, transparent);
   background: color-mix(in srgb, var(--text) 4%, transparent);
-  cursor: pointer;
+  cursor: default;
   flex-shrink: 0;
   vertical-align: middle;
   transition: background 140ms ease, border-color 140ms ease, box-shadow 140ms ease, opacity 140ms ease, transform 100ms ease;
@@ -780,7 +780,7 @@ input[type="radio"] {
   accent-color: var(--accent-solid);
   width: 14px;
   height: 14px;
-  cursor: pointer;
+  cursor: default;
 }
 
 .transcode-table-wrap {

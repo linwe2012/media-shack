@@ -519,7 +519,6 @@ impl MediaShackApp {
                             .px(px(8.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .cursor_pointer()
                             .text_xs()
                             .bg(if lib.active_collection_id.is_none() { Palette::accent_soft() } else { Palette::surface_elevated() })
                             .text_color(if lib.active_collection_id.is_none() { Palette::accent_text() } else { Palette::text() })
@@ -540,7 +539,6 @@ impl MediaShackApp {
                             .px(px(8.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .cursor_pointer()
                             .text_xs()
                             .bg(if on { Palette::accent_soft() } else { Palette::surface_elevated() })
                             .text_color(if on { Palette::accent_text() } else { Palette::text() })
@@ -966,7 +964,6 @@ impl MediaShackApp {
                                         .py(px(7.0))
                                         .border_b_1()
                                         .border_color(Palette::border())
-                                        .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Right,
                                             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -1022,7 +1019,6 @@ impl MediaShackApp {
                                         .py(px(6.0))
                                         .border_b_1()
                                         .border_color(Palette::border())
-                                        .cursor_pointer()
                                         .bg(if checked { Palette::accent_soft() } else { Palette::surface() })
                                         .on_mouse_down(
                                             MouseButton::Right,

@@ -450,7 +450,6 @@ impl Render for StartupShell {
                                     .px(px(14.0))
                                     .py(px(6.0))
                                     .rounded(px(8.0))
-                                    .cursor_pointer()
                                     .bg(Palette::danger_soft())
                                     .border_1()
                                     .border_color(Palette::danger())

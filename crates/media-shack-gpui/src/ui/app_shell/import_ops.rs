@@ -590,7 +590,6 @@ impl MediaShackApp {
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(6.0))
-                                    .cursor_pointer()
                                     .bg(Palette::surface_elevated())
                                     .border_1()
                                     .border_color(Palette::border())
@@ -1634,7 +1633,6 @@ impl MediaShackApp {
                                 .w(px(20.0))
                                 .h(px(20.0))
                                 .rounded(px(5.0))
-                                .cursor_pointer()
                                 .hover(|s| s.bg(Palette::hover_bg()))
                                 .tooltip(shell_tooltip("Dismiss"))
                                 .on_click(cx.listener(move |this, _, _, cx| {

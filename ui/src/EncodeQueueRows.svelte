@@ -444,7 +444,7 @@
 {#if viewMode === 'gallery'}
   <div class="tc-gallery-wrap">
     <div class="tc-gallery-head">
-      <label class="inline-row" style="gap:6px;cursor:pointer;font-size:12px;" title={!hasSelectableVisible ? 'No visible selectable files to toggle' : (allChecked || someChecked) ? 'Clear selection' : 'Select all visible files'}>
+      <label class="inline-row" style="gap:6px;cursor: default;font-size:12px;" title={!hasSelectableVisible ? 'No visible selectable files to toggle' : (allChecked || someChecked) ? 'Clear selection' : 'Select all visible files'}>
         <input id="tc-chk-master" bind:this={masterInput} type="checkbox" checked={allChecked} disabled={!hasSelectableVisible} title={!hasSelectableVisible ? 'No visible selectable files to toggle' : (allChecked || someChecked) ? 'Clear selection' : 'Select all visible files'} aria-label="Toggle all visible selectable files" onchange={(event) => { const next = !(allChecked || someChecked); event.currentTarget.checked = next; props.onToggleAll(next); }} />
         <span class="muted">Select all visible</span>
       </label>

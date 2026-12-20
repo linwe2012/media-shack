@@ -786,7 +786,7 @@ impl MediaShackApp {
                                 .items_center()
                                 .gap(px(8.0))
                                 .when(trash_supported, |d| {
-                                    d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    d.on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(m) =
                                             this.transcode.replace_larger_modal.as_mut()
                                         {
@@ -848,7 +848,6 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(m) = this.transcode.replace_larger_modal.as_mut() {
                                         m.dont_ask_again = !m.dont_ask_again;
@@ -911,7 +910,6 @@ impl MediaShackApp {
                                                     .px(px(8.0))
                                                     .py(px(3.0))
                                                     .rounded(px(5.0))
-                                                    .cursor_pointer()
                                                     .text_size(px(11.0))
                                                     .font_weight(if !scope_forever {
                                                         FontWeight::SEMIBOLD
@@ -946,7 +944,6 @@ impl MediaShackApp {
                                                     .px(px(8.0))
                                                     .py(px(3.0))
                                                     .rounded(px(5.0))
-                                                    .cursor_pointer()
                                                     .text_size(px(11.0))
                                                     .font_weight(if scope_forever {
                                                         FontWeight::SEMIBOLD
@@ -1064,7 +1061,6 @@ impl MediaShackApp {
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(7.0))
-                                .cursor_pointer()
                                 .bg(btn_bg)
                                 .hover(|s| s.opacity(0.9))
                                 .text_xs()
@@ -1181,7 +1177,6 @@ impl MediaShackApp {
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(7.0))
-                                .cursor_pointer()
                                 .bg(btn_bg)
                                 .hover(|s| s.opacity(0.9))
                                 .text_xs()
@@ -1236,7 +1231,6 @@ impl MediaShackApp {
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(7.0))
-                                .cursor_pointer()
                                 .bg(Palette::danger())
                                 .hover(|s| s.opacity(0.9))
                                 .text_xs()
@@ -1815,7 +1809,6 @@ impl MediaShackApp {
                                 .px(px(12.0))
                                 .py(px(6.0))
                                 .rounded(px(7.0))
-                                .cursor_pointer()
                                 .bg(btn_bg)
                                 .when(busy, |el| el.opacity(0.55).cursor_default())
                                 .when(!busy, |el| el.hover(|s| s.opacity(0.9)))

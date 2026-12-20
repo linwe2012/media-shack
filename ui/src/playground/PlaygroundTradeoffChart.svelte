@@ -456,7 +456,7 @@
     padding: 2px 4px;
     margin: -2px -4px;
     border-radius: 6px;
-    cursor: pointer;
+    cursor: default;
     text-align: left;
   }
 
@@ -560,7 +560,7 @@
   }
 
   .pt-point {
-    cursor: pointer;
+    cursor: default;
     outline: none;
   }
 
@@ -730,7 +730,7 @@
     background: var(--surface-2);
     color: var(--text);
     font-size: 10.5px;
-    cursor: pointer;
+    cursor: default;
   }
 
   .pt-chip:hover {

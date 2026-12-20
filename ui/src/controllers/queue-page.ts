@@ -2484,6 +2484,25 @@ export function createQueuePageController(ctx: AppContext): QueuePageController 
             const nextOrdered = ids.map((jid) => (waitingSet.has(jid) ? nextWaiting[cursor++] : jid));
             await ctx.invoke("reorder_jobs", { queueId: job.queue_id, orderedJobIds: nextOrdered }).catch((error) => showToast(String(error), "warn"));
           }
+          if (action.startsWith("reorder-waiting:")) {
+            let nextWaiting: unknown;
+            try {
+              nextWaiting = JSON.parse(action.slice("reorder-waiting:".length));
+            } catch {
+              return;
+            }
+            if (!Array.isArray(nextWaiting) || nextWaiting.length < 2) return;
+            const curSnap = ctx.getSnapshot();
+            const ids = (curSnap?.jobs || []).filter((candidate) => candidate.queue_id === job.queue_id).map((candidate) => candidate.id);
+            const waiting = (curSnap?.jobs || []).filter((candidate) => candidate.queue_id === job.queue_id && ["ready", "queued"].includes(candidate.status)).map((candidate) => candidate.id);
+            const waitingSet = new Set(waiting);
+            const cleaned = nextWaiting.filter((wid): wid is string => typeof wid === "string" && waitingSet.has(wid));
+            for (const wid of waiting) if (!cleaned.includes(wid)) cleaned.push(wid);
+            if (cleaned.length !== waiting.length || cleaned.every((wid, i) => wid === waiting[i])) return;
+            let cursor = 0;
+            const nextOrdered = ids.map((jid) => (waitingSet.has(jid) ? cleaned[cursor++] : jid));
+            await ctx.invoke("reorder_jobs", { queueId: job.queue_id, orderedJobIds: nextOrdered }).catch((error) => showToast(String(error), "warn"));
+          }
         },
         onMounted: (ctrl) => {
           if (!isCurrent()) return;

@@ -509,7 +509,7 @@
       </div>
     </div>
     <details class="setup-card" id="org-similario-card">
-      <summary class="setup-row-between" style="cursor:pointer;list-style:none;">
+      <summary class="setup-row-between" style="cursor: default;list-style:none;">
         <span class="setup-kicker" style="margin:0;">Perceptual Similarity Tuning (Similario)</span>
         <span class="muted tabular-nums" style="font-size:11px;">
           {similario.cropdetect ? "Cropdetect" : "Full frame"} · {similario.use_audio ? "Video+Audio" : "Video only"} · ±{similario.duration_tolerance_pct}% dur · {similario.window_count} windows
@@ -736,7 +736,7 @@
     </div>
 
     <details class="setup-card" id="org-custom-vocab-card">
-      <summary class="setup-row-between" style="cursor:pointer;list-style:none;">
+      <summary class="setup-row-between" style="cursor: default;list-style:none;">
         <span class="setup-kicker" style="margin:0;">Custom Visual Tag Vocabulary</span>
         <span class="muted tabular-nums" style="font-size:11px;">{customVocab.length} custom tag{customVocab.length === 1 ? "" : "s"}</span>
       </summary>
@@ -931,7 +931,7 @@
           <div
             class="inline-row"
             data-org-job-card={f.id}
-            style="justify-content:space-between;padding:8px 10px;border-radius:9px;background:var(--surface-2);border:1px solid {f.selected ? 'var(--accent-border)' : 'var(--border)'};gap:10px;cursor:pointer;"
+            style="justify-content:space-between;padding:8px 10px;border-radius:9px;background:var(--surface-2);border:1px solid {f.selected ? 'var(--accent-border)' : 'var(--border)'};gap:10px;cursor: default;"
             onclick={(ev) => {
               if ((ev.target as HTMLElement | null)?.closest("button, input")) return;
               w.onSelectCard(f.id);
@@ -1032,7 +1032,7 @@
             </div>
             <div class="inline-row" style="gap:4px;flex-wrap:wrap;">
               {#each grp.sampleJobs as mj (mj.id)}
-                <button type="button" class="tag-chip" style="cursor:pointer;" onclick={() => f.onPreviewJob(mj.id)}>{mj.name}</button>
+                <button type="button" class="tag-chip" style="cursor: default;" onclick={() => f.onPreviewJob(mj.id)}>{mj.name}</button>
               {/each}
             </div>
           </div>

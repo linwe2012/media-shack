@@ -773,7 +773,6 @@ impl Render for CommandPaletteView {
                                     .px(px(7.0))
                                     .py(px(2.5))
                                     .rounded(px(5.0))
-                                    .cursor_pointer()
                                     .bg(Palette::surface_elevated())
                                     .border_1()
                                     .border_color(Palette::border())
@@ -869,7 +868,6 @@ impl Render for CommandPaletteView {
                                                         .px(px(5.0))
                                                         .py(px(1.0))
                                                         .rounded(px(4.0))
-                                                        .cursor_pointer()
                                                         .hover(|s| {
                                                             s.bg(Palette::hover_bg())
                                                                 .text_color(Palette::text())
@@ -900,7 +898,6 @@ impl Render for CommandPaletteView {
                                         .px(px(10.0))
                                         .py(px(7.0))
                                         .rounded(px(7.0))
-                                        .cursor_pointer()
                                         .bg(if active {
                                             Palette::accent_soft()
                                         } else {

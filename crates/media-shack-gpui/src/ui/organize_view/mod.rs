@@ -536,7 +536,6 @@ impl MediaShackApp {
                                         .px(px(6.0))
                                         .py(px(2.0))
                                         .rounded(px(5.0))
-                                        .cursor_pointer()
                                         .bg(Palette::surface_elevated())
                                         .border_1()
                                         .border_color(Palette::border())
@@ -566,7 +565,6 @@ impl MediaShackApp {
                                         .px(px(6.0))
                                         .py(px(2.0))
                                         .rounded(px(5.0))
-                                        .cursor_pointer()
                                         .bg(Palette::danger_soft())
                                         .border_1()
                                         .border_color(Palette::danger())
@@ -934,7 +932,6 @@ impl MediaShackApp {
             .when(sidebar_collapsed, |el| el.w_full().h(px(28.0)))
             .when(!sidebar_collapsed, |el| el.w(px(22.0)).h(px(22.0)))
             .rounded(px(6.0))
-            .cursor_pointer()
             .hover(|s| s.bg(Palette::hover_bg()))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.organize_ui.sidebar_collapsed = !this.organize_ui.sidebar_collapsed;
@@ -1104,7 +1101,6 @@ impl MediaShackApp {
                 el.justify_between().gap(px(6.0)).px(px(8.0)).py(px(6.0))
             })
             .rounded(px(7.0))
-            .cursor_pointer()
             .bg(if active {
                 Palette::seg_active()
             } else {

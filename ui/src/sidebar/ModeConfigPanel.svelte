@@ -110,7 +110,7 @@
           variant="card"
           id="cfg-ded-sha"
           title="Exact BLAKE3 + SHA-256 hash"
-          style="cursor:pointer;"
+          style="cursor: default;"
           checked={cfg.dedupeAlsoSha256}
           onchange={(checked) => cfg.onToggleSha256(checked)}
         />
@@ -118,7 +118,7 @@
           variant="card"
           id="cfg-ded-perc"
           title="Perceptual match"
-          style="cursor:pointer;"
+          style="cursor: default;"
           checked={cfg.dedupePerceptual}
           onchange={(checked) => cfg.onTogglePerceptual(checked)}
         />
@@ -347,7 +347,7 @@
           id="side-set-faces-enabled"
           title="Anonymous Face Grouping"
           subtitle="Enable opt-in local face clustering across all tabs"
-          style="cursor:pointer;margin-top:6px;"
+          style="cursor: default;margin-top:6px;"
           checked={settingsView.facesEnabled}
           onchange={(enabled) => emitAppEvent("ms-settings-faces-enabled", { enabled })}
         />
@@ -488,7 +488,7 @@
         variant="card"
         id="rp-deep"
         title="Deep bitstream & candidate scan"
-        style="cursor:pointer;"
+        style="cursor: default;"
         checked={cfg.deepScan}
         onchange={(deepScan) => cfg.onSavePolicy({ deepScan, videoOnly: cfg.videoOnly, timeoutSecs: cfg.timeoutSecs })}
       />
@@ -496,7 +496,7 @@
         variant="card"
         id="rp-vonly"
         title="Prioritize video-only (omit corrupt audio)"
-        style="cursor:pointer;"
+        style="cursor: default;"
         checked={cfg.videoOnly}
         onchange={(videoOnly) => cfg.onSavePolicy({ deepScan: cfg.deepScan, videoOnly, timeoutSecs: cfg.timeoutSecs })}
       />

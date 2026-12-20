@@ -446,6 +446,7 @@ export interface PreflightBannerState {
 
 interface ChromeState {
   tabs: ResourceTabView[];
+  onReorderTabs: ((orderedQueueIds: string[]) => void) | null;
   settings: SettingsTabView | null;
   footer: FooterView;
   queueSetup: QueueSetupView | null;
@@ -506,6 +507,7 @@ export function defaultActions(): ActionBarView {
 
 export const chromeState: ChromeState = $state({
   tabs: [],
+  onReorderTabs: null,
   settings: null,
   actions: defaultActions(),
   emptyWorkspace: null,

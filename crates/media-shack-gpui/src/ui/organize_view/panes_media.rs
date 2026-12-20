@@ -132,7 +132,6 @@ impl MediaShackApp {
                                         .px(px(10.0))
                                         .py(px(5.0))
                                         .rounded(px(7.0))
-                                        .cursor_pointer()
                                         .bg(Palette::danger_soft())
                                         .border_1()
                                         .border_color(Palette::danger())
@@ -219,7 +218,6 @@ impl MediaShackApp {
                                             .gap(px(10.0))
                                             .border_b_1()
                                             .border_color(Palette::border())
-                                            .cursor_pointer()
                                             .bg(if is_selected {
                                                 Palette::accent_soft()
                                             } else {
@@ -733,7 +731,6 @@ impl MediaShackApp {
                                     .px(px(10.0))
                                     .py(px(7.0))
                                     .rounded(px(7.0))
-                                    .cursor_pointer()
                                     .bg(Palette::canvas())
                                     .border_1()
                                     .border_color(if is_keep {
@@ -1724,7 +1721,6 @@ impl MediaShackApp {
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(7.0))
-                            .cursor_pointer()
                             .bg(Palette::canvas())
                             .border_1()
                             .border_color(if self.selected_job_id.as_deref() == Some(j.id.as_str()) {

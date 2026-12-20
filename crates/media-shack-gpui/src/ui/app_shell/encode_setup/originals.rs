@@ -71,7 +71,6 @@ impl MediaShackApp {
                                 .px(px(8.0))
                                 .py(px(5.0))
                                 .rounded(px(6.0))
-                                .cursor_pointer()
                                 .text_xs()
                                 .bg(if on {
                                     Palette::accent_soft()
@@ -119,7 +118,6 @@ impl MediaShackApp {
                             .items_center()
                             .justify_between()
                             .gap(px(10.0))
-                            .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_active_tab_async(false, cx, |next| {
                                     next.min_savings_enabled = !next.min_savings_enabled;
@@ -168,7 +166,6 @@ impl MediaShackApp {
                                                 .px(px(6.0))
                                                 .py(px(2.0))
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .bg(Palette::surface())
                                                 .border_1()
                                                 .border_color(Palette::border())
@@ -198,7 +195,6 @@ impl MediaShackApp {
                                                 .px(px(6.0))
                                                 .py(px(2.0))
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .bg(Palette::surface())
                                                 .border_1()
                                                 .border_color(Palette::border())
@@ -226,7 +222,6 @@ impl MediaShackApp {
                                                 .px(px(6.0))
                                                 .py(px(2.0))
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .bg(Palette::surface())
                                                 .border_1()
                                                 .border_color(Palette::border())
@@ -256,7 +251,6 @@ impl MediaShackApp {
                                                 .px(px(6.0))
                                                 .py(px(2.0))
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .bg(Palette::surface())
                                                 .border_1()
                                                 .border_color(Palette::border())
@@ -289,7 +283,6 @@ impl MediaShackApp {
                                     .px(px(7.0))
                                     .py(px(3.0))
                                     .rounded(px(6.0))
-                                    .cursor_pointer()
                                     .text_xs()
                                     .bg(if on {
                                         Palette::accent_soft()
@@ -325,7 +318,6 @@ impl MediaShackApp {
                                     .px(px(7.0))
                                     .py(px(3.0))
                                     .rounded(px(6.0))
-                                    .cursor_pointer()
                                     .text_xs()
                                     .bg(if on {
                                         Palette::accent_soft()
@@ -372,7 +364,6 @@ impl MediaShackApp {
                                     .items_center()
                                     .justify_between()
                                     .gap(px(10.0))
-                                    .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.mutate_active_tab_async(false, cx, |next| {
                                             next.output_config.early_abort_enabled =
@@ -430,7 +421,6 @@ impl MediaShackApp {
                                                     .px(px(6.0))
                                                     .py(px(2.0))
                                                     .rounded(px(5.0))
-                                                    .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
                                                     .border_color(Palette::border())
@@ -463,7 +453,6 @@ impl MediaShackApp {
                                                     .px(px(6.0))
                                                     .py(px(2.0))
                                                     .rounded(px(5.0))
-                                                    .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
                                                     .border_color(Palette::border())
@@ -498,7 +487,6 @@ impl MediaShackApp {
                                                     .px(px(6.0))
                                                     .py(px(2.0))
                                                     .rounded(px(5.0))
-                                                    .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
                                                     .border_color(Palette::border())
@@ -531,7 +519,6 @@ impl MediaShackApp {
                                                     .px(px(6.0))
                                                     .py(px(2.0))
                                                     .rounded(px(5.0))
-                                                    .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
                                                     .border_color(Palette::border())

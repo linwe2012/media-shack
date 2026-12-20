@@ -401,6 +401,7 @@ pub fn run() {
             commands::download_resource,
             commands::create_queue_tab,
             commands::rename_queue_tab,
+            commands::reorder_queue_tabs,
             commands::delete_queue_tab,
             commands::select_queue_tab,
             commands::set_queue_tab_type,

@@ -778,7 +778,7 @@
                 <div class="rc-row-main rc-row-align-top">
                   <div class="rc-row-info">
                     <div class="rc-row-title">
-                      <label for={id('inp-crf')} style="cursor:pointer;">Constant Quality (CRF <span id={id('lbl-crf-range')}>0–{crfMax}</span>)</label>
+                      <label for={id('inp-crf')} style="cursor: default;">Constant Quality (CRF <span id={id('lbl-crf-range')}>0–{crfMax}</span>)</label>
                       {@render modalQuestion('crf', 'help-crf-box', 'Which CRF number should I choose?')}
                     </div>
                     <div class="rc-row-desc">Lower = higher quality &amp; larger file · Start at {av1 ? '27' : '20'}</div>
@@ -960,7 +960,7 @@
                 <div class="rc-row-main">
                   <div class="rc-row-info">
                     <div class="rc-row-title">
-                      <label for={id('inp-hevc-denoise')} style="cursor:pointer;">Noise Reduction (Denoise)</label>
+                      <label for={id('inp-hevc-denoise')} style="cursor: default;">Noise Reduction (Denoise)</label>
                       {@render modalQuestion('hevc_nr', 'help-hevc-nr-box', 'What does H.265 Noise Reduction do?')}
                     </div>
                     <div class="rc-row-desc">Fast built-in libx265 DCT denoiser (0–2000)</div>
@@ -991,7 +991,7 @@
                 <div class="rc-row-main rc-row-align-top">
                   <div class="rc-row-info">
                     <div class="rc-row-title">
-                      <label for={id('inp-film-grain')} style="cursor:pointer;">Film Grain Synthesis (FGS)</label>
+                      <label for={id('inp-film-grain')} style="cursor: default;">Film Grain Synthesis (FGS)</label>
                       {@render modalQuestion('fgs', 'help-fgs-box', 'What does AV1 Film Grain Synthesis do?')}
                     </div>
                     <div class="rc-row-desc">Models film grain separately to save bitrate on grainy footage</div>
@@ -1026,7 +1026,7 @@
                       id={id('chk-fgs-denoise')}
                       title="Denoise before encoding"
                       subtitle={preDenoiseActive ? 'Auto-off (film-grain-denoise=0) while Pre-Encode Denoise is active' : 'SVT-AV1 MCTF denoise + re-synthesize grain on decode'}
-                      style={preDenoiseActive ? 'opacity:0.65;cursor:not-allowed;' : 'cursor:pointer;'}
+                      style={preDenoiseActive ? 'opacity:0.65;cursor:not-allowed;' : 'cursor: default;'}
                       disabled={preDenoiseActive}
                       checked={!preDenoiseActive && (recipe.film_grain_denoise ?? true)}
                       onchange={(checked) => setRecipe('film_grain_denoise', checked)}
@@ -1093,7 +1093,7 @@
                 >
                   {#snippet titleContent()}
                     <span style="display:inline-flex;align-items:center;">
-                      <label for={id('chk-ten-bit')} style="cursor:pointer;">10-bit Color Depth</label>
+                      <label for={id('chk-ten-bit')} style="cursor: default;">10-bit Color Depth</label>
                       {@render modalQuestion('tenbit', 'help-tenbit-box', 'What does 10-bit Color Depth ON vs OFF do?')}
                     </span>
                   {/snippet}
@@ -1111,7 +1111,7 @@
                 >
                   {#snippet titleContent()}
                     <span style="display:inline-flex;align-items:center;">
-                      <label for={id('chk-tolerant-decode')} style="cursor:pointer;">Tolerant Decode</label>
+                      <label for={id('chk-tolerant-decode')} style="cursor: default;">Tolerant Decode</label>
                       {@render modalQuestion('tolerant', 'help-tolerant-box', 'What does Tolerant Decode do?')}
                     </span>
                   {/snippet}
@@ -1131,7 +1131,7 @@
               >
                 {#snippet titleContent()}
                   <span style="display:inline-flex;align-items:center;">
-                    <label for={id('chk-compat-force-override')} style="cursor:pointer;">Allow compatibility fallbacks</label>
+                    <label for={id('chk-compat-force-override')} style="cursor: default;">Allow compatibility fallbacks</label>
                     {@render modalQuestion('compat', 'help-compat-box', 'How gated video compatibility settings work')}
                   </span>
                 {/snippet}
@@ -1393,7 +1393,7 @@
     <div class="field-block">
       <div class="setup-row-between">
         <span class="field-label" style="display:inline-flex;align-items:center;">
-          <label for={id('inp-crf')} style="cursor:pointer;">Constant Quality (CRF <span id={id('lbl-crf-range')}>0–{crfMax}</span>)</label>
+          <label for={id('inp-crf')} style="cursor: default;">Constant Quality (CRF <span id={id('lbl-crf-range')}>0–{crfMax}</span>)</label>
           <button type="button" class="help-q-btn" data-help-toggle={id('help-crf-box')} aria-expanded={Boolean(help['crf'])} class:active={help['crf']} onclick={() => help['crf'] = !help['crf']} title="Which CRF number should I choose?">?</button>
         </span>
         <div class="crf-stepper">
@@ -1525,7 +1525,7 @@
     <div class="field-block" class:hidden={!av1}>
       <div class="setup-row-between" style="gap:6px;">
         <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
-          <label for={id('inp-film-grain')} style="cursor:pointer;">Film Grain Synthesis (FGS)</label>
+          <label for={id('inp-film-grain')} style="cursor: default;">Film Grain Synthesis (FGS)</label>
           <button type="button" class="help-q-btn" data-help-toggle={id('help-fgs-box')} aria-expanded={Boolean(help['fgs'])} class:active={help['fgs']} onclick={() => help['fgs'] = !help['fgs']} title="What does AV1 Film Grain Synthesis do?">?</button>
         </span>
         <input id={id('inp-film-grain')} class="crf-num-pill" type="number" min="0" max="50" step="1" bind:value={filmGrainDraft} onfocus={() => { filmGrainEditing = true; }} onblur={() => { filmGrainEditing = false; }} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
@@ -1553,7 +1553,7 @@
           id={id('chk-fgs-denoise')}
           title="Denoise before encoding"
           subtitle={preDenoiseActive ? 'Auto-off (film-grain-denoise=0) while Pre-Encode Denoise is active' : 'SVT-AV1 MCTF denoise + re-synthesize grain on decode'}
-          style={preDenoiseActive ? 'padding-top:4px;opacity:0.65;cursor:not-allowed;' : 'padding-top:4px;cursor:pointer;'}
+          style={preDenoiseActive ? 'padding-top:4px;opacity:0.65;cursor:not-allowed;' : 'padding-top:4px;cursor: default;'}
           disabled={preDenoiseActive}
           checked={!preDenoiseActive && (recipe.film_grain_denoise ?? true)}
           onchange={(checked) => setRecipe('film_grain_denoise', checked)}
@@ -1565,7 +1565,7 @@
     <div class="field-block" class:hidden={av1}>
       <div class="setup-row-between" style="gap:6px;">
         <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
-          <label for={id('inp-hevc-denoise')} style="cursor:pointer;">Noise Reduction (Denoise)</label>
+          <label for={id('inp-hevc-denoise')} style="cursor: default;">Noise Reduction (Denoise)</label>
           <button type="button" class="help-q-btn" data-help-toggle={id('help-hevc-nr-box')} aria-expanded={Boolean(help['hevc_nr'])} class:active={help['hevc_nr']} onclick={() => help['hevc_nr'] = !help['hevc_nr']} title="What does H.265 Noise Reduction do?">?</button>
         </span>
         <input id={id('inp-hevc-denoise')} class="crf-num-pill" style="width:56px;" type="number" min="0" max="2000" step="50" value={recipe.hevc_denoise ?? 0} onchange={(event) => setHevcDenoise(Number(event.currentTarget.value))} aria-label="HEVC Noise Reduction strength (0 to 2000)" />
@@ -1620,7 +1620,7 @@
       >
         {#snippet titleContent()}
           <span style="display:inline-flex;align-items:center;">
-            <label for={id('chk-ten-bit')} style="cursor:pointer;">10-bit Color Depth</label>
+            <label for={id('chk-ten-bit')} style="cursor: default;">10-bit Color Depth</label>
             <button type="button" class="help-q-btn" data-help-toggle={id('help-tenbit-box')} aria-expanded={Boolean(help['tenbit'])} class:active={help['tenbit']} onclick={() => help['tenbit'] = !help['tenbit']} title="What does 10-bit Color Depth ON vs OFF do?">?</button>
           </span>
         {/snippet}
@@ -1639,7 +1639,7 @@
       >
         {#snippet titleContent()}
           <span style="display:inline-flex;align-items:center;">
-            <label for={id('chk-tolerant-decode')} style="cursor:pointer;">Tolerant Decode</label>
+            <label for={id('chk-tolerant-decode')} style="cursor: default;">Tolerant Decode</label>
             <button type="button" class="help-q-btn" data-help-toggle={id('help-tolerant-box')} aria-expanded={Boolean(help['tolerant'])} class:active={help['tolerant']} onclick={() => help['tolerant'] = !help['tolerant']} title="What does Tolerant Decode do?">?</button>
           </span>
         {/snippet}
@@ -1850,7 +1850,7 @@
     border: none;
     background: transparent;
     color: var(--text);
-    cursor: pointer;
+    cursor: default;
     text-align: left;
     transition: background 120ms ease;
   }

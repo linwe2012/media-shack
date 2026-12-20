@@ -41,7 +41,7 @@
             type="button"
             class="btn-link-plain"
             title={r.path}
-            style="flex:1;overflow:hidden;text-overflow:ellipsis;text-align:left;background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer;"
+            style="flex:1;overflow:hidden;text-overflow:ellipsis;text-align:left;background:none;border:0;color:inherit;font:inherit;padding:0;cursor: default;"
             onclick={() => sb.onSelectRoot(r.id)}
           >{r.label || r.path}</button>
           <button
@@ -69,7 +69,7 @@
         <div class="sb-item" class:active={sb.activeCollectionId === c.id}>
           <button
             type="button"
-            style="flex:1;text-align:left;background:none;border:0;color:inherit;font:inherit;padding:0;cursor:pointer;"
+            style="flex:1;text-align:left;background:none;border:0;color:inherit;font:inherit;padding:0;cursor: default;"
             onclick={() => sb.onSelectCollection(c)}
           >{c.name}</button>
           {#if !c.is_builtin}

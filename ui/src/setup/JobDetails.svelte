@@ -1260,7 +1260,7 @@
         {#if job.diagnostics}
           {#key job.id}
             <details open={job.status === 'failed'}>
-              <summary class="btn-link" style="font-size:11px;cursor:pointer;">Show full FFmpeg output</summary>
+              <summary class="btn-link" style="font-size:11px;cursor: default;">Show full FFmpeg output</summary>
               <pre class="mono muted tc-error-msg" style="font-size:10px;white-space:pre-wrap;word-break:break-all;margin:6px 0 0;max-height:220px;overflow:auto;">{job.diagnostics.split('\n').slice(-80).join('\n')}</pre>
             </details>
           {/key}
@@ -1292,7 +1292,7 @@
     border-radius: 5px;
     background: transparent;
     color: var(--muted);
-    cursor: pointer;
+    cursor: default;
     transition: background 120ms ease, color 120ms ease;
   }
   .jd-inline-copy-btn:hover {
@@ -1333,7 +1333,7 @@
     color: var(--text);
     font-size: 11.5px;
     font-weight: 600;
-    cursor: pointer;
+    cursor: default;
   }
   .jd-quick-enqueue-toggle:hover {
     background: var(--hover-bg, rgba(255, 255, 255, 0.06));

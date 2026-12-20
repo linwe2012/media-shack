@@ -216,7 +216,6 @@ impl MediaShackApp {
                                 .w(px(26.0))
                                 .h(px(26.0))
                                 .rounded(px(6.0))
-                                .cursor_pointer()
                                 .hover(|s| s.bg(Palette::hover_bg()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.tools_modal_open = false;

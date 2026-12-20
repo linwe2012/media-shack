@@ -145,7 +145,7 @@ impl MediaShackApp {
                                         .text_color(Palette::accent_text())
                                         .font_weight(FontWeight::MEDIUM)
                                         .when(can_apply, |btn| {
-                                            btn.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                            btn.on_click(cx.listener(move |this, _, _, cx| {
                                                 this.apply_waiting_ids(
                                                     qid_apply_waiting.clone(), targets.clone(), cx,
                                                 );
@@ -160,7 +160,6 @@ impl MediaShackApp {
                                     .px(px(7.0))
                                     .py(px(2.0))
                                     .rounded(px(5.0))
-                                    .cursor_pointer()
                                     .whitespace_nowrap()
                                     .bg(Palette::surface())
                                     .border_1()
@@ -177,7 +176,6 @@ impl MediaShackApp {
                                         .id("btn-del-profile")
                                         .p(px(3.0))
                                         .rounded(px(5.0))
-                                        .cursor_pointer()
                                         .bg(Palette::surface())
                                         .border_1()
                                         .border_color(Palette::border())
@@ -203,7 +201,6 @@ impl MediaShackApp {
                     .px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(7.0))
-                    .cursor_pointer()
                     .bg(Palette::canvas())
                     .border_1()
                     .border_color(Palette::border())

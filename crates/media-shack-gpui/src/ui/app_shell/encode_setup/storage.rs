@@ -119,7 +119,6 @@ impl MediaShackApp {
                                                 row.child(
                                                     div()
                                                         .id("btn-reset-dest-root")
-                                                        .cursor_pointer()
                                                         .text_color(Palette::accent_text())
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
@@ -158,7 +157,6 @@ impl MediaShackApp {
                                     .px(px(8.0))
                                     .py(px(4.0))
                                     .rounded(px(6.0))
-                                    .cursor_pointer()
                                     .bg(Palette::surface())
                                     .border_1()
                                     .border_color(Palette::border())
@@ -234,7 +232,6 @@ impl MediaShackApp {
                                                 .px(px(7.0))
                                                 .py(px(3.0))
                                                 .rounded(px(6.0))
-                                                .cursor_pointer()
                                                 .text_xs()
                                                 .bg(if on {
                                                     Palette::accent_soft()
@@ -322,7 +319,6 @@ impl MediaShackApp {
                                             .px(px(8.0))
                                             .py(px(4.0))
                                             .rounded(px(6.0))
-                                            .cursor_pointer()
                                             .bg(Palette::surface())
                                             .border_1()
                                             .border_color(Palette::border())
@@ -349,7 +345,6 @@ impl MediaShackApp {
                                             .px(px(8.0))
                                             .py(px(4.0))
                                             .rounded(px(6.0))
-                                            .cursor_pointer()
                                             .bg(Palette::accent_soft())
                                             .border_1()
                                             .border_color(Palette::accent_border())
@@ -484,7 +479,6 @@ impl MediaShackApp {
                                 .px(px(8.0))
                                 .py(px(5.0))
                                 .rounded(px(6.0))
-                                .cursor_pointer()
                                 .text_xs()
                                 .bg(if keep_cmp {
                                     Palette::accent_soft()
@@ -516,7 +510,6 @@ impl MediaShackApp {
                                 .px(px(8.0))
                                 .py(px(5.0))
                                 .rounded(px(6.0))
-                                .cursor_pointer()
                                 .text_xs()
                                 .bg(if !keep_cmp {
                                     Palette::accent_soft()

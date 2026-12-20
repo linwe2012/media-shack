@@ -99,7 +99,6 @@ impl MediaShackApp {
                 .hover(|s| s.bg(Palette::surface_elevated()))
                 .border_b_1()
                 .border_color(Palette::border())
-                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let set = this
                         .queue_ui
@@ -140,7 +139,7 @@ impl MediaShackApp {
                                     Palette::surface()
                                 })
                                 .when(!selectable_for_chk.is_empty(), |d| {
-                                    d.cursor_pointer().on_click(cx.listener(
+                                    d.on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             if all_chk {
@@ -452,7 +451,6 @@ impl MediaShackApp {
                                     .px(px(8.0))
                                     .py(px(3.5))
                                     .rounded(px(6.0))
-                                    .cursor_pointer()
                                     .bg(Palette::surface_elevated())
                                     .border_1()
                                     .border_color(Palette::border_strong())
@@ -482,7 +480,6 @@ impl MediaShackApp {
                                 .px(px(8.0))
                                 .py(px(3.5))
                                 .rounded(px(6.0))
-                                .cursor_pointer()
                                 .bg(Palette::surface_elevated())
                                 .border_1()
                                 .border_color(Palette::border())
@@ -661,7 +658,7 @@ impl MediaShackApp {
                                         Palette::surface()
                                     })
                                     .when(!is_busy, |d| {
-                                        d.cursor_pointer().on_click(cx.listener(
+                                        d.on_click(cx.listener(
                                             move |this, ev: &ClickEvent, _, cx| {
                                                 cx.stop_propagation();
                                                 this.toggle_queue_selection_with_shift(
@@ -692,7 +689,7 @@ impl MediaShackApp {
                                 .items_center()
                                 .gap(px(2.0))
                                 .when(can_drag, |d| {
-                                    d.cursor(CursorStyle::OpenHand).on_drag(
+                                    d.cursor_default().on_drag(
                                         QueueRowDrag {
                                             tab: drag_tab,
                                             job_id: drag_source_jid,
@@ -716,7 +713,6 @@ impl MediaShackApp {
                                             )))
                                             .p(px(2.5))
                                             .rounded(px(4.0))
-                                            .cursor_pointer()
                                             .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -742,7 +738,6 @@ impl MediaShackApp {
                                             )))
                                             .p(px(2.5))
                                             .rounded(px(4.0))
-                                            .cursor_pointer()
                                             .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -780,7 +775,6 @@ impl MediaShackApp {
                         .overflow_hidden()
                         .bg(slot_bg)
                         .hover(|s| s.bg(Palette::hover_bg()))
-                        .cursor_pointer()
                         .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
                         .when(can_drag, |el| {
                             el.on_drag_move(cx.listener(
@@ -950,7 +944,6 @@ impl MediaShackApp {
                                         .px(px(6.0))
                                         .py(px(2.0))
                                         .rounded(px(5.0))
-                                        .cursor_pointer()
                                         .bg(Palette::surface_elevated())
                                         .border_1()
                                         .border_color(Palette::border())
@@ -1186,7 +1179,6 @@ impl MediaShackApp {
                     .gap(px(6.0))
                     .bg(slot_bg)
                     .hover(|s| s.bg(Palette::surface_elevated()))
-                    .cursor_pointer()
                     .when(!is_last, |d| d.border_b_1().border_color(Palette::border()))
                     .when(can_drag, |el| {
                         el.on_drag_move(cx.listener(
@@ -1285,7 +1277,6 @@ impl MediaShackApp {
                                                     .px(px(5.0))
                                                     .py(px(1.5))
                                                     .rounded(px(4.5))
-                                                    .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
                                                     .border_color(Palette::border())
@@ -1470,7 +1461,6 @@ impl MediaShackApp {
                                         .px(px(7.0))
                                         .py(px(2.5))
                                         .rounded(px(5.0))
-                                        .cursor_pointer()
                                         .bg(rgba(0x00000000))
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
@@ -1495,7 +1485,6 @@ impl MediaShackApp {
                                         .px(px(7.0))
                                         .py(px(2.5))
                                         .rounded(px(5.0))
-                                        .cursor_pointer()
                                         .bg(Palette::accent())
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -1519,7 +1508,6 @@ impl MediaShackApp {
                                         .px(px(7.0))
                                         .py(px(2.5))
                                         .rounded(px(5.0))
-                                        .cursor_pointer()
                                         .bg(rgba(0x00000000))
                                         .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
@@ -1564,7 +1552,6 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .py(px(2.5))
                                             .rounded(px(5.0))
-                                            .cursor_pointer()
                                             .bg(Palette::surface_elevated())
                                             .border_1()
                                             .border_color(Palette::border())
@@ -1596,7 +1583,6 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .py(px(2.5))
                                             .rounded(px(5.0))
-                                            .cursor_pointer()
                                             .bg(Palette::warn_soft())
                                             .border_1()
                                             .border_color(Palette::warn())
@@ -1622,7 +1608,6 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .py(px(2.5))
                                             .rounded(px(5.0))
-                                            .cursor_pointer()
                                             .bg(if is_larger_than_original {
                                                 Palette::warn().opacity(0.14)
                                             } else {
@@ -1676,7 +1661,6 @@ impl MediaShackApp {
                                                 .items_center()
                                                 .justify_center()
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .hover(|s| s.bg(Palette::hover_bg()))
                                                 .text_xs()
                                                 .text_color(Palette::muted())
@@ -1761,7 +1745,6 @@ impl MediaShackApp {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(5.0))
-                                    .cursor_pointer()
                                     .hover(|s| s.bg(Palette::hover_bg()))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
@@ -1842,7 +1825,6 @@ impl MediaShackApp {
                                                     "qp-grp-selall-{group_idx}"
                                                 )))
                                                 .mt(px(2.0))
-                                                .cursor_pointer()
                                                 .text_size(px(11.0))
                                                 .text_color(Palette::muted())
                                                 .underline()
@@ -1881,7 +1863,6 @@ impl MediaShackApp {
                                                         .px(px(9.0))
                                                         .py(px(4.0))
                                                         .rounded(px(6.5))
-                                                        .cursor_pointer()
                                                         .bg(Palette::surface_elevated())
                                                         .border_1()
                                                         .border_color(Palette::border_strong())
@@ -2031,7 +2012,6 @@ impl MediaShackApp {
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(7.0))
-                            .cursor_pointer()
                             .bg(Palette::surface_elevated())
                             .border_1()
                             .border_color(Palette::border())
@@ -2119,7 +2099,6 @@ impl MediaShackApp {
                         })
                         .when(is_selected, |d| d.bg(Palette::accent_soft()))
                         .hover(|s| s.bg(Palette::hover_bg()))
-                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_job_id = Some(jid_sel.clone());
                             this.sidebar_tab = SidebarTab::JobDetails;
@@ -2217,7 +2196,6 @@ impl MediaShackApp {
                                                 .px(px(8.0))
                                                 .py(px(3.5))
                                                 .rounded(px(6.0))
-                                                .cursor_pointer()
                                                 .bg(Palette::surface_elevated())
                                                 .border_1()
                                                 .border_color(Palette::border())
@@ -2284,7 +2262,6 @@ impl MediaShackApp {
                                                 .px(px(8.0))
                                                 .py(px(3.5))
                                                 .rounded(px(6.0))
-                                                .cursor_pointer()
                                                 .bg(if is_larger {
                                                     Palette::warn().opacity(0.14)
                                                 } else {
@@ -2405,7 +2382,6 @@ impl MediaShackApp {
                                                     .px(px(7.0))
                                                     .py(px(2.0))
                                                     .rounded(px(5.0))
-                                                    .cursor_pointer()
                                                     .border_1()
                                                     .border_color(Palette::danger().opacity(0.45))
                                                     .bg(Palette::danger().opacity(0.08))

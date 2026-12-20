@@ -8,7 +8,7 @@
   border-left: 1px solid var(--border);
   font-size: 11.5px;
   color: var(--muted);
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   user-select: none;
 }
@@ -73,7 +73,7 @@
   align-items: center;
   gap: 12px;
   padding: 9px 12px;
-  cursor: pointer;
+  cursor: default;
   transition: background-color 120ms ease;
 }
 
@@ -229,7 +229,7 @@
   font-weight: 500;
   color: var(--text);
   text-align: left;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
 }
 
@@ -302,7 +302,7 @@
 
 .transcode-table tbody tr.tc-row {
   background: transparent;
-  cursor: pointer;
+  cursor: default;
   transition: background 100ms ease;
 }
 
@@ -466,11 +466,11 @@
 .qp-table .col-rank .qp-mv-dn { grid-row: 2; }
 
 .qp-status-draggable {
-  cursor: grab;
+  cursor: default;
 }
 
 .qp-status-draggable:active {
-  cursor: grabbing;
+  cursor: default;
 }
 
 .qp-table .qp-actions-slots {
@@ -607,7 +607,7 @@
 .enc-mode-btn {
   all: unset;
   box-sizing: border-box;
-  cursor: pointer;
+  cursor: default;
   min-width: 24px;
   height: 24px;
   padding: 0 6px;
@@ -665,7 +665,7 @@
 
 .enc-chip-edit {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -692,7 +692,7 @@
 
 .enc-chip-clear {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -801,7 +801,7 @@
 
 .fr-link-btn {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   font-size: 12px;
   color: var(--muted);
   text-decoration: underline;
@@ -811,7 +811,7 @@
 
 .fr-close-btn {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   width: 24px;
   height: 24px;
   border-radius: 6px;
@@ -841,7 +841,7 @@
   color: var(--text);
   font-size: 11.5px;
   font-weight: 550;
-  cursor: pointer;
+  cursor: default;
   transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
 }
 .fr-smart-pill:hover {
@@ -890,7 +890,7 @@
 
 .fr-qlink {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   color: var(--muted);
   font-weight: 550;
 }
@@ -918,7 +918,7 @@
   color: var(--text);
   font-size: 12px;
   font-weight: 600;
-  cursor: pointer;
+  cursor: default;
   transition: border-color 120ms ease, background 120ms ease;
 }
 .fr-codec-chip:hover {
@@ -988,7 +988,7 @@
 
 .fr-op-toggle {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   min-width: 34px;
   padding: 0 9px;
   display: inline-flex;
@@ -1024,7 +1024,7 @@
 
 .fr-unit-toggle {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   padding: 0 11px;
   display: inline-flex;
   align-items: center;
@@ -1063,7 +1063,7 @@
   color: var(--muted);
   font-size: 11px;
   font-weight: 550;
-  cursor: pointer;
+  cursor: default;
   transition: border-color 110ms ease, color 110ms ease, background 110ms ease;
 }
 .fr-preset-btn:hover {
@@ -1174,7 +1174,7 @@
 
 .col-sort-btn {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1251,7 +1251,7 @@
 
 .col-flt-btn {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   display: none;
   align-items: center;
   justify-content: center;
@@ -1312,7 +1312,7 @@
 
 .col-filter-opt {
   all: unset;
-  cursor: pointer;
+  cursor: default;
   padding: 5px 8px;
   border-radius: 6px;
   color: var(--text);
@@ -1452,7 +1452,7 @@
   font-size: 12px;
   font-weight: 500;
   color: var(--muted);
-  cursor: pointer;
+  cursor: default;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
@@ -1511,7 +1511,7 @@
   font-size: 12px;
   font-weight: 500;
   color: var(--muted);
-  cursor: pointer;
+  cursor: default;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
@@ -1739,7 +1739,7 @@
   font-size: 10px;
   font-weight: 700;
   line-height: 1;
-  cursor: pointer;
+  cursor: default;
   padding: 0;
   margin-left: 4px;
   vertical-align: middle;
@@ -1935,7 +1935,7 @@
   font-family: var(--ui-sans);
   font-size: 12px;
   font-weight: 500;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   max-width: 100%;
   transition: border-color 120ms ease, background 120ms ease, box-shadow 120ms ease;
@@ -2013,7 +2013,7 @@
   font-size: 12px;
   font-weight: 500;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
 }
 
@@ -2171,7 +2171,7 @@ body.os-windows .window-controls-slot:empty {
   border-radius: 6px;
   font-size: 12px;
   color: var(--text);
-  cursor: pointer;
+  cursor: default;
   display: flex;
   align-items: center;
   justify-content: space-between;

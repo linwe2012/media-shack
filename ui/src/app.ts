@@ -1977,6 +1977,16 @@ export function startApp() {
       };
     });
 
+    chromeState.onReorderTabs = (orderedQueueIds: string[]) => {
+      const orderIndex = new Map(orderedQueueIds.map((id, i) => [id, i]));
+      chromeState.tabs = [...chromeState.tabs].sort(
+        (a, b) => (orderIndex.get(a.id) ?? 9999) - (orderIndex.get(b.id) ?? 9999)
+      );
+      void invoke("reorder_queue_tabs", { orderedQueueIds }).catch((err) => {
+        showToast("Could not reorder tabs: " + String(err), "err");
+      });
+    };
+
     chromeState.settings = settingsTabOpen ? {
       active: currentPlatformView === "settings",
       select: () => {

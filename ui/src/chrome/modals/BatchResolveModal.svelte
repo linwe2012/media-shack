@@ -78,7 +78,7 @@
 
   <div class="resolve-card">
     <div class="setup-kicker">Batch Action (No Re-encoding Required)</div>
-    <label class="inline-row" style="gap:6px;font-size:12px;margin:6px 0 8px;cursor:pointer;">
+    <label class="inline-row" style="gap:6px;font-size:12px;margin:6px 0 8px;cursor: default;">
       <input type="checkbox" bind:checked={keepBackup} disabled={model.running} />
       <span>Do not delete original files (keep originals / <code>.orig</code> backup copies)</span>
     </label>

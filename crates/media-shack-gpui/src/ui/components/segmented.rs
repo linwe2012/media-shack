@@ -98,15 +98,20 @@ pub fn seg_option_base(
         .flex()
         .items_center()
         .justify_center()
-        .cursor_pointer()
         .text_xs()
         .font_weight(if active {
-            FontWeight::SEMIBOLD
+            FontWeight::MEDIUM
         } else {
             FontWeight::NORMAL
         })
         .bg(if active {
             Palette::seg_active()
+        } else {
+            rgba(0x00000000)
+        })
+        .border_1()
+        .border_color(if active {
+            Palette::seg_active_border()
         } else {
             rgba(0x00000000)
         })

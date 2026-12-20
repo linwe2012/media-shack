@@ -69,7 +69,7 @@
   border: none;
   background: transparent;
   color: var(--text-muted);
-  cursor: pointer;
+  cursor: default;
   padding: 0 2px;
 }
 .repair-progress {

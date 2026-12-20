@@ -2732,7 +2732,7 @@
     background: transparent;
     color: var(--text);
     font-size: 11.5px;
-    cursor: pointer;
+    cursor: default;
     min-width: 0;
   }
 
@@ -2778,7 +2778,7 @@
     background: transparent;
     color: var(--muted);
     font-size: 13px;
-    cursor: pointer;
+    cursor: default;
   }
 
   .pg-clip-remove:hover {
@@ -2881,8 +2881,8 @@
   }
 
   .pg-preset-pill.active {
-    border-color: var(--accent-solid, #3b82f6);
-    background: var(--accent-soft, rgba(59, 130, 246, 0.14));
+    border-color: var(--seg-active-border, var(--accent-border, var(--border-strong)));
+    background: var(--seg-active-bg, var(--accent-soft, rgba(59, 130, 246, 0.14)));
   }
 
   .pg-preset-pill-main {
@@ -2894,12 +2894,12 @@
     background: transparent;
     color: var(--text);
     font-size: 12px;
-    cursor: pointer;
+    cursor: default;
   }
 
   .pg-preset-pill.active .pg-preset-pill-name,
   .pg-preset-pill-compact.active .pg-preset-pill-main {
-    font-weight: 600;
+    font-weight: 500;
   }
 
   .pg-preset-pill-spec {
@@ -2933,7 +2933,7 @@
     border-left: 1px solid var(--border);
     background: transparent;
     color: var(--muted);
-    cursor: pointer;
+    cursor: default;
   }
 
   .pg-preset-pill-actions .pg-preset-act:first-child {
@@ -2997,7 +2997,7 @@
     border: 1px solid var(--border);
     background: var(--bg);
     font-size: 12px;
-    cursor: pointer;
+    cursor: default;
   }
 
   .pg-toggle-row input {
@@ -3019,7 +3019,7 @@
     background: var(--bg);
     color: var(--text);
     font-size: 12px;
-    cursor: pointer;
+    cursor: default;
     transition: border-color 0.12s ease, background 0.12s ease;
   }
 
@@ -3091,14 +3091,14 @@
     font-weight: 500;
     text-align: center;
     white-space: nowrap;
-    cursor: pointer;
+    cursor: default;
     transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
   }
   .pg-mode-toggle.active {
-    border-color: var(--accent-solid, #3b82f6);
-    background: var(--accent-soft, rgba(59, 130, 246, 0.15));
+    border-color: var(--seg-active-border, var(--accent-border, var(--border-strong)));
+    background: var(--seg-active-bg, var(--accent-soft, rgba(59, 130, 246, 0.15)));
     color: var(--text);
-    font-weight: 600;
+    font-weight: 500;
   }
   .pg-mode-control { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .pg-mode-control .pg-input { flex: 1; min-width: 0; }
@@ -3120,7 +3120,7 @@
     color: var(--muted);
     font-size: 11px;
     font-weight: 500;
-    cursor: pointer;
+    cursor: default;
     transition: border-color 0.1s ease, background 0.1s ease, color 0.1s ease;
   }
   .pg-crf-cell:hover { border-color: var(--accent-solid, #3b82f6); color: var(--text); }
@@ -3146,7 +3146,7 @@
     border-radius: 4px;
     background: transparent;
     color: var(--muted);
-    cursor: pointer;
+    cursor: default;
     font-size: 10px;
     min-width: 0;
   }
@@ -3241,7 +3241,7 @@
     height: 22px;
     display: flex;
     align-items: center;
-    cursor: pointer;
+    cursor: default;
     touch-action: none;
     user-select: none;
   }
@@ -3607,7 +3607,7 @@
     color: var(--text);
     text-align: left;
     font-size: 11.5px;
-    cursor: pointer;
+    cursor: default;
   }
 
   .pg-chart-row.is-orig {
@@ -3802,7 +3802,7 @@
     color: var(--text);
     font-size: 10.5px;
     font-weight: 600;
-    cursor: pointer;
+    cursor: default;
   }
 
   .pg-pin-btn.active-a {
@@ -3995,7 +3995,7 @@
     background: var(--bg);
     color: var(--text);
     overflow: hidden;
-    cursor: pointer;
+    cursor: default;
     transition: border-color 0.12s ease, box-shadow 0.12s ease;
   }
 

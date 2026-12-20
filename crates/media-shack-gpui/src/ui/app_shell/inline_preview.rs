@@ -714,7 +714,6 @@ impl MediaShackApp {
                         .px(px(7.0))
                         .py(px(3.0))
                         .rounded(px(5.0))
-                        .cursor_pointer()
                         .text_color(Palette::accent_text())
                         .hover(|s| s.bg(Palette::hover_bg()))
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -751,7 +750,7 @@ impl MediaShackApp {
                     .items_center()
                     .justify_center()
                     .when(!is_mock && !popup_open, |el| {
-                        el.cursor_pointer()
+                        el
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_inline_preview_play(
                                     jid_stage.clone(),
@@ -838,7 +837,6 @@ impl MediaShackApp {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .cursor_pointer()
                                 .hover(|s| s.bg(rgba(0x000000C4)))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
@@ -893,7 +891,6 @@ impl MediaShackApp {
                                             .px(px(10.0))
                                             .py(px(4.0))
                                             .rounded(px(6.0))
-                                            .cursor_pointer()
                                             .bg(Palette::surface())
                                             .border_1()
                                             .border_color(Palette::border_strong())
@@ -991,7 +988,6 @@ impl MediaShackApp {
                                             .when(use_mpv, |b| b.w(px(26.0)).h(px(26.0)))
                                             .when(!use_mpv, |b| b.h(px(26.0)).px(px(9.0)))
                                             .rounded(px(6.0))
-                                            .cursor_pointer()
                                             .bg(Palette::accent())
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::SEMIBOLD)
@@ -1027,7 +1023,6 @@ impl MediaShackApp {
                                                 .h(px(24.0))
                                                 .px(px(5.0))
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .hover(|s| {
                                                     s.bg(Palette::hover_bg())
                                                         .text_color(Palette::text())
@@ -1056,7 +1051,6 @@ impl MediaShackApp {
                                                 .h(px(24.0))
                                                 .px(px(5.0))
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .hover(|s| {
                                                     s.bg(Palette::hover_bg())
                                                         .text_color(Palette::text())
@@ -1106,7 +1100,6 @@ impl MediaShackApp {
                                                 .w(px(24.0))
                                                 .h(px(24.0))
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .bg(if muted {
                                                     Palette::warn_soft()
                                                 } else {
@@ -1148,7 +1141,6 @@ impl MediaShackApp {
                                                 .w(px(24.0))
                                                 .h(px(24.0))
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .hover(|s| s.bg(Palette::hover_bg()))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Err(err) =
@@ -1174,7 +1166,6 @@ impl MediaShackApp {
                                             .w(px(24.0))
                                             .h(px(24.0))
                                             .rounded(px(5.0))
-                                            .cursor_pointer()
                                             .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.settings.ui_settings.show_inline_preview = false;
@@ -1352,7 +1343,6 @@ impl MediaShackApp {
                                             .border_1()
                                             .border_color(Palette::border())
                                             .bg(Palette::surface_elevated())
-                                            .cursor_pointer()
                                             .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.open_rename_video_modal(
@@ -1379,7 +1369,6 @@ impl MediaShackApp {
                                             .border_1()
                                             .border_color(Palette::danger().opacity(0.4))
                                             .bg(Palette::danger_soft())
-                                            .cursor_pointer()
                                             .hover(|s| s.opacity(0.85))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.open_delete_source_modal(
@@ -1407,7 +1396,6 @@ impl MediaShackApp {
                                             .border_1()
                                             .border_color(Palette::border())
                                             .bg(Palette::surface_elevated())
-                                            .cursor_pointer()
                                             .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.step_selected_preview_job(-1, cx);
@@ -1430,7 +1418,6 @@ impl MediaShackApp {
                                             .border_1()
                                             .border_color(Palette::border())
                                             .bg(Palette::surface_elevated())
-                                            .cursor_pointer()
                                             .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.step_selected_preview_job(1, cx);
@@ -1451,7 +1438,6 @@ impl MediaShackApp {
                                         .w(px(26.0))
                                         .h(px(26.0))
                                         .rounded(px(6.0))
-                                        .cursor_pointer()
                                         .hover(|s| s.bg(Palette::hover_bg()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_preview_popup_modal(cx);
@@ -1473,7 +1459,7 @@ impl MediaShackApp {
                         .items_center()
                         .justify_center()
                         .when(!is_mock, |el| {
-                            el.cursor_pointer()
+                            el
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_inline_preview_play(
                                         jid_stage.clone(),
@@ -1555,7 +1541,6 @@ impl MediaShackApp {
                                                 .px(px(12.0))
                                                 .py(px(5.0))
                                                 .rounded(px(7.0))
-                                                .cursor_pointer()
                                                 .bg(Palette::surface())
                                                 .border_1()
                                                 .border_color(Palette::border_strong())
@@ -1620,7 +1605,6 @@ impl MediaShackApp {
                                                 .when(use_mpv, |b| b.w(px(30.0)).h(px(30.0)))
                                                 .when(!use_mpv, |b| b.h(px(30.0)).px(px(10.0)))
                                                 .rounded(px(7.0))
-                                                .cursor_pointer()
                                                 .bg(Palette::accent())
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -1656,7 +1640,6 @@ impl MediaShackApp {
                                                     .h(px(28.0))
                                                     .px(px(7.0))
                                                     .rounded(px(6.0))
-                                                    .cursor_pointer()
                                                     .hover(|s| {
                                                         s.bg(Palette::hover_bg())
                                                             .text_color(Palette::text())
@@ -1685,7 +1668,6 @@ impl MediaShackApp {
                                                     .h(px(28.0))
                                                     .px(px(7.0))
                                                     .rounded(px(6.0))
-                                                    .cursor_pointer()
                                                     .hover(|s| {
                                                         s.bg(Palette::hover_bg())
                                                             .text_color(Palette::text())
@@ -1734,7 +1716,6 @@ impl MediaShackApp {
                                                     .w(px(28.0))
                                                     .h(px(28.0))
                                                     .rounded(px(6.0))
-                                                    .cursor_pointer()
                                                     .bg(if muted {
                                                         Palette::warn_soft()
                                                     } else {
@@ -1776,7 +1757,6 @@ impl MediaShackApp {
                                                     .w(px(28.0))
                                                     .h(px(28.0))
                                                     .rounded(px(6.0))
-                                                    .cursor_pointer()
                                                     .hover(|s| s.bg(Palette::hover_bg()))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if let Err(err) = this

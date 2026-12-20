@@ -73,7 +73,6 @@ impl SettingsView {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .cursor_pointer()
                                     .on_click(self.app_listener_local(cx, |this, _, _, cx| {
                                         let next = !this.settings.ui_settings.faces_enabled;
                                         this.set_faces_enabled(next, cx);
@@ -664,7 +663,6 @@ impl SettingsView {
                                                 .px(px(8.0))
                                                 .py(px(3.0))
                                                 .rounded_full()
-                                                .cursor_pointer()
                                                 .bg(Palette::accent_soft())
                                                 .text_xs()
                                                 .text_color(Palette::accent_text())

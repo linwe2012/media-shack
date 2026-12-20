@@ -45,7 +45,6 @@ pub fn dropdown_menu_item(id: impl Into<ElementId>, active: bool) -> Stateful<Di
         .px(px(8.0))
         .py(px(5.0))
         .rounded(px(6.0))
-        .cursor_pointer()
         .text_xs()
         .bg(if active {
             Palette::accent_soft()

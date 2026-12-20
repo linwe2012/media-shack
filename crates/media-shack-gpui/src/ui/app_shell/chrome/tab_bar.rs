@@ -156,30 +156,21 @@ impl MediaShackApp {
             self.dragging_tab_id = Some(drag_tab_id.to_string());
             changed = true;
         }
-        if inside && drag_tab_id != target_tab_id {
-            let ordered = self.current_tab_order();
-            let next = reorder_tab_ids(&ordered, drag_tab_id, target_tab_id, place_before)
-                .map(|_| (target_tab_id.to_string(), place_before));
-            if next.is_some() {
-                if self.tab_drag_drop_target != next {
-                    self.tab_drag_drop_target = next;
-                    changed = true;
-                }
-            } else if self
-                .tab_drag_drop_target
-                .as_ref()
-                .is_some_and(|(id, _)| id == target_tab_id)
-            {
-                self.tab_drag_drop_target = None;
-                changed = true;
-            }
-        } else if self
-            .tab_drag_drop_target
-            .as_ref()
-            .is_some_and(|(id, _)| id == target_tab_id)
-        {
+        if self.tab_drag_drop_target.is_some() {
             self.tab_drag_drop_target = None;
             changed = true;
+        }
+        if inside && drag_tab_id != target_tab_id {
+            let ordered = self.current_tab_order();
+            if let Some(next) = reorder_tab_ids(&ordered, drag_tab_id, target_tab_id, place_before)
+            {
+                if let Err(err) = self.backend.reorder_queue_tabs(&next) {
+                    self.set_error(err);
+                } else {
+                    self.reload_meta_only(cx);
+                }
+                changed = true;
+            }
         }
         if changed {
             cx.notify();
@@ -522,11 +513,7 @@ impl MediaShackApp {
                                                 })
                                             })
                                             .text_size(px(12.5))
-                                            .font_weight(if is_active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
+                                            .font_weight(FontWeight::MEDIUM)
                                             .on_mouse_down(MouseButton::Left, {
                                                 let qid_dbl = tab.id.clone();
                                                 cx.listener(
@@ -686,11 +673,7 @@ impl MediaShackApp {
                                                 })
                                             })
                                             .text_size(px(12.5))
-                                            .font_weight(if is_active {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
+                                            .font_weight(FontWeight::MEDIUM)
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
                                             })

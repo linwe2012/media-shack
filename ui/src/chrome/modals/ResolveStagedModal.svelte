@@ -131,7 +131,7 @@
   <div class="resolve-card">
     <div class="setup-kicker">Choose Output Action (No Re-encoding Required)</div>
     {#if !model.videoReview}
-      <label class="inline-row" style="gap:6px;font-size:12px;margin:6px 0 8px;cursor:pointer;">
+      <label class="inline-row" style="gap:6px;font-size:12px;margin:6px 0 8px;cursor: default;">
         <input type="checkbox" bind:checked={keepBackup} disabled={busy} />
         <span>Keep original / <code>.orig</code> backup copy when replacing</span>
       </label>

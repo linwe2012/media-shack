@@ -276,7 +276,6 @@ impl MediaShackApp {
                                             .px(px(8.0))
                                             .py(px(3.0))
                                             .rounded(px(6.0))
-                                            .cursor_pointer()
                                             .bg(Palette::surface_elevated())
                                             .border_1()
                                             .border_color(Palette::border())
@@ -298,7 +297,6 @@ impl MediaShackApp {
                                         .px(px(8.0))
                                         .py(px(3.0))
                                         .rounded(px(6.0))
-                                        .cursor_pointer()
                                         .bg(Palette::accent())
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -634,7 +632,6 @@ impl MediaShackApp {
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
-                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.queue_ui.telemetry_details_expanded =
                             !this.queue_ui.telemetry_details_expanded;
@@ -742,7 +739,6 @@ impl MediaShackApp {
                                     .px(px(8.0))
                                     .py(px(4.5))
                                     .rounded(px(7.0))
-                                    .cursor_pointer()
                                     .bg(if is_sel {
                                         Palette::accent_soft()
                                     } else {
@@ -811,7 +807,6 @@ impl MediaShackApp {
                                 .gap(px(2.0))
                                 .p(px(9.0))
                                 .rounded(px(8.0))
-                                .cursor_pointer()
                                 .bg(if expanded && metric == TelemetryChartMetric::Ratio {
                                     Palette::accent_soft()
                                 } else {
@@ -910,7 +905,6 @@ impl MediaShackApp {
                                 .gap(px(2.0))
                                 .p(px(9.0))
                                 .rounded(px(8.0))
-                                .cursor_pointer()
                                 .bg(if expanded && metric == TelemetryChartMetric::Speed {
                                     Palette::accent_soft()
                                 } else {
@@ -1001,7 +995,6 @@ impl MediaShackApp {
                             .px(px(8.0))
                             .py(px(3.0))
                             .rounded(px(6.0))
-                            .cursor_pointer()
                             .bg(Palette::surface_elevated())
                             .border_1()
                             .border_color(Palette::border())
@@ -1206,7 +1199,6 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .py(px(2.0))
                                             .rounded(px(CTRL_BAR_INNER_RADIUS))
-                                            .cursor_pointer()
                                             .text_size(px(10.5))
                                             .bg(if on {
                                                 Palette::seg_active()

@@ -357,9 +357,14 @@ export function startPlatform() {
     updateSettingsView({ effectiveAccentHex: normalizeHex(color) });
     let track = hexToRgb(color);
     const dark = isEffectiveDark();
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 16; i++) {
       const light = relativeLuminance(track);
-      const target = dark && light < 0.18 ? 255 : !dark && light > 0.78 ? 0 : null;
+      const target =
+        dark && light < 0.21
+          ? 255
+          : !dark && (light > 0.78 || (light > 0.18 && light < 0.21))
+            ? 0
+            : null;
       if (target === null) break;
       const channel = (v: number) => Math.round((v * 9 + target) / 10);
       track = { r: channel(track.r), g: channel(track.g), b: channel(track.b) };

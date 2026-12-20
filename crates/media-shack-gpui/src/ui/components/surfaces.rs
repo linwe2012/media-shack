@@ -127,7 +127,6 @@ pub fn dismissible_pill(
         .rounded_full()
         .border_1()
         .border_color(Palette::accent_border())
-        .cursor_pointer()
         .bg(bg)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)

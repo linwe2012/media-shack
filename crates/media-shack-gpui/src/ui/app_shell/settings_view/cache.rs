@@ -232,7 +232,6 @@ impl SettingsView {
                                                     .h(px(CTRL_H_MD))
                                                     .px(px(10.0))
                                                     .rounded(px(CTRL_RADIUS_MD))
-                                                    .cursor_pointer()
                                                     .bg(Palette::surface_elevated())
                                                     .border_1()
                                                     .border_color(Palette::border())
@@ -292,7 +291,7 @@ impl SettingsView {
                                                     })
                                                     .when(!can_clear_all, |d| d.opacity(0.45))
                                                     .when(can_clear_all, |d| {
-                                                        d.cursor_pointer().on_click(self.app_listener_local(cx, move |this, _, _, cx| {
+                                                        d.on_click(self.app_listener_local(cx, move |this, _, _, cx| {
                                                             if this.settings.cache_busy || this.tasks_ui.conversion_busy() || (total_bytes == 0 && total_items == 0) {
                                                                 return;
                                                             }
@@ -453,7 +452,6 @@ impl SettingsView {
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(6.0))
-                                                        .cursor_pointer()
                                                         .on_click(self.app_listener_local(cx, move |this, _, _, _cx| {
                                                             if this.settings.cache_busy || this.tasks_ui.conversion_busy() {
                                                                 return;
@@ -502,7 +500,7 @@ impl SettingsView {
                                                     })
                                                     .when(!can_del, |d| d.opacity(0.45))
                                                     .when(can_del, |d| {
-                                                        d.cursor_pointer().on_click(self.app_listener_local(cx, move |this, _, _, cx| {
+                                                        d.on_click(self.app_listener_local(cx, move |this, _, _, cx| {
                                                             if this.settings.cache_busy || this.tasks_ui.conversion_busy() || is_empty {
                                                                 return;
                                                             }
@@ -639,7 +637,6 @@ impl SettingsView {
                                                     .h(px(CTRL_H_SM))
                                                     .px(px(8.0))
                                                     .rounded(px(CTRL_RADIUS_SM))
-                                            .cursor_pointer()
                                             .bg(Palette::surface_elevated())
                                             .border_1()
                                             .border_color(Palette::border())

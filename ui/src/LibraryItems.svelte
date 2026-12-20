@@ -390,7 +390,7 @@
     color: inherit;
     font: inherit;
     padding: 0;
-    cursor: pointer;
+    cursor: default;
     width: 100%;
     text-align: inherit;
   }

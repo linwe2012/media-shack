@@ -72,7 +72,6 @@ impl MediaShackApp {
                 .aria_selected(selected)
                 .tooltip(shell_tooltip(mode_full_label(mode)))
                 .gap(px(5.0))
-                .h(px(CTRL_H_MD - 2.0))
                 .px(px(if compact { 7.0 } else { 9.0 }))
                 .rounded(px(CTRL_BAR_INNER_RADIUS))
                 .when(high_contrast, |el| {
@@ -162,7 +161,7 @@ impl MediaShackApp {
                             .h(px(CTRL_BAR_HEIGHT))
                             .rounded(px(CTRL_BAR_RADIUS))
                             .when(sel_count > 0, |el| {
-                                el.cursor_pointer()
+                                el
                                     .hover(|s| s.bg(Palette::surface_elevated()))
                             })
                             .when(sel_count == 0, |el| el.opacity(0.45))
@@ -213,7 +212,6 @@ impl MediaShackApp {
                                 .px(px(7.0))
                                 .h(px(CTRL_BAR_HEIGHT))
                                 .rounded(px(CTRL_BAR_RADIUS))
-                                .cursor_pointer()
                                 .bg(Palette::danger_soft())
                                 .hover(|s| s.bg(Palette::danger().opacity(0.22)))
                                 .text_xs()
@@ -242,7 +240,6 @@ impl MediaShackApp {
                             .w(px(CTRL_BAR_HEIGHT))
                             .h(px(CTRL_BAR_HEIGHT))
                             .rounded(px(CTRL_BAR_RADIUS))
-                            .cursor_pointer()
                             .bg(if self.library_view_active {
                                 Palette::accent_soft()
                             } else {
@@ -284,7 +281,6 @@ impl MediaShackApp {
                                 .h(px(CTRL_BAR_HEIGHT))
                                 .px(px(10.0))
                                 .rounded(px(CTRL_BAR_RADIUS))
-                                .cursor_pointer()
                                 .bg(if pause_scheduled {
                                     Palette::surface_elevated()
                                 } else {
@@ -325,7 +321,6 @@ impl MediaShackApp {
                                 .h(px(CTRL_BAR_HEIGHT))
                                 .px(px(10.0))
                                 .rounded(px(CTRL_BAR_RADIUS))
-                                .cursor_pointer()
                                 .bg(Palette::danger_soft())
                                 .border_1()
                                 .border_color(Palette::danger())
@@ -400,7 +395,6 @@ impl MediaShackApp {
                             .w(px(CTRL_BAR_HEIGHT))
                             .h(px(CTRL_BAR_HEIGHT))
                             .rounded(px(CTRL_BAR_RADIUS))
-                            .cursor_pointer()
                             .bg(rgba(0x00000000))
                             .hover(|s| s.bg(Palette::surface_elevated()))
                             .tooltip(shell_tooltip("Toggle Side Panel"))

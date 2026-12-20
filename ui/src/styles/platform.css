@@ -123,7 +123,7 @@
   background: transparent;
   color: var(--text);
   font-size: 12px;
-  cursor: pointer;
+  cursor: default;
   text-align: left;
 }
 .sb-item:hover { background: var(--surface-2); }
@@ -161,7 +161,7 @@
   padding: 5px 8px;
   text-align: left;
   font-weight: 600;
-  cursor: pointer;
+  cursor: default;
   user-select: none;
   white-space: nowrap;
   z-index: 2;
@@ -192,7 +192,7 @@
   border-radius: 6px;
   background: var(--surface);
   overflow: hidden;
-  cursor: pointer;
+  cursor: default;
   display: flex;
   flex-direction: column;
 }
@@ -240,7 +240,7 @@
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 8px;
-  cursor: pointer;
+  cursor: default;
   background: var(--bg);
 }
 .dup-group-card.active { border-color: var(--accent); background: var(--surface-2); }
@@ -295,7 +295,7 @@
   border: none;
   background: transparent;
   color: var(--text-muted);
-  cursor: pointer;
+  cursor: default;
   padding: 0 2px;
   font-size: 11px;
 }
@@ -339,7 +339,7 @@
   color: inherit;
   font: inherit;
   font-weight: 500;
-  cursor: pointer;
+  cursor: default;
   padding: 2px 2px;
 }
 .tab-item.active .tab-select-btn {
@@ -352,7 +352,7 @@
   border: 1px solid var(--border);
   background: var(--surface-2);
   color: var(--text);
-  cursor: pointer;
+  cursor: default;
 }
 .tab-type-pill {
   font-size: 10px;

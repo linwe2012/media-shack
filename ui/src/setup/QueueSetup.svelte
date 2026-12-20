@@ -436,7 +436,7 @@
       <div class="field-block">
         <div class="setup-row-between">
           <span class="field-label" style="display:inline-flex;align-items:center;">
-            <label for="inp-out-template" style="cursor:pointer;">Filename Pattern</label>
+            <label for="inp-out-template" style="cursor: default;">Filename Pattern</label>
             <button type="button" class="help-q-btn" data-help-toggle="help-tmpl-box" aria-expanded={Boolean(help["help-tmpl-box"])} class:active={help["help-tmpl-box"]} onclick={() => help["help-tmpl-box"] = !help["help-tmpl-box"]} title="Available template variables">?</button>
           </span>
           {#if output?.path_template}
@@ -605,9 +605,9 @@
           <option value="pause_on_first">Pause on first error</option>
         </select>
       </div>
-      <SwitchRow variant="card" id="chk-recursive" title="Include nested subfolders" style="cursor:pointer;" checked={queue?.recursive_import ?? true} onchange={(value) => { void update((patch) => { patch.recursive_import = value; }); }} />
-      <SwitchRow variant="card" id="chk-keep-awake" title="Keep computer awake" style="cursor:pointer;" checked={queue?.keep_awake ?? true} onchange={(value) => { void update((patch) => { patch.keep_awake = value; }); }} />
-      <SwitchRow variant="card" id="chk-full-decode" title="Full A/V decode verify" style="cursor:pointer;" checked={Boolean(queue?.full_decode_verify)} onchange={(value) => { void update((patch) => { patch.full_decode_verify = value; }); }} />
+      <SwitchRow variant="card" id="chk-recursive" title="Include nested subfolders" style="cursor: default;" checked={queue?.recursive_import ?? true} onchange={(value) => { void update((patch) => { patch.recursive_import = value; }); }} />
+      <SwitchRow variant="card" id="chk-keep-awake" title="Keep computer awake" style="cursor: default;" checked={queue?.keep_awake ?? true} onchange={(value) => { void update((patch) => { patch.keep_awake = value; }); }} />
+      <SwitchRow variant="card" id="chk-full-decode" title="Full A/V decode verify" style="cursor: default;" checked={Boolean(queue?.full_decode_verify)} onchange={(value) => { void update((patch) => { patch.full_decode_verify = value; }); }} />
     </div>
   </div>
   {/key}

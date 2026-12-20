@@ -906,25 +906,38 @@ impl MediaShackApp {
         drag_job_id: &str,
         row_tab: &str,
         target_job_id: &str,
-        zone: &'static str,
+        _zone: &'static str,
         inside: bool,
         place_before: bool,
         cx: &mut Context<Self>,
     ) {
-        if inside && drag_tab == row_tab && drag_job_id != target_job_id {
-            let next = Some((target_job_id.to_string(), place_before, zone));
-            if self.queue_ui.drag_drop_target != next {
-                self.queue_ui.drag_drop_target = next;
-                cx.notify();
-            }
-        } else if self
-            .queue_ui
-            .drag_drop_target
-            .as_ref()
-            .is_some_and(|(id, _, z)| id == target_job_id && *z == zone)
-        {
+        if self.queue_ui.drag_drop_target.is_some() {
             self.queue_ui.drag_drop_target = None;
-            cx.notify();
+        }
+        if inside && drag_tab == row_tab && drag_job_id != target_job_id {
+            let qid = self.active_queue_id();
+            if let Some(rows) = self.active_rows() {
+                let ordered: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+                let waiting_ids: Vec<String> = rows
+                    .iter()
+                    .filter(|r| matches!(r.status, JobStatus::Ready | JobStatus::Queued))
+                    .map(|r| r.id.clone())
+                    .collect();
+                if let Some(next) = reorder_waiting_queue_ids(
+                    &ordered,
+                    &waiting_ids,
+                    drag_job_id,
+                    target_job_id,
+                    place_before,
+                ) {
+                    if let Err(e) = self.backend.reorder_jobs(&qid, &next) {
+                        self.set_error(e);
+                    } else {
+                        self.reload_active_queue_data(cx);
+                    }
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -937,19 +950,13 @@ impl MediaShackApp {
         waiting_ids: &[String],
         cx: &mut Context<Self>,
     ) {
+        self.queue_ui.drag_drop_target = None;
         if drag_tab != row_tab || drag_job_id == target_job_id {
-            self.queue_ui.drag_drop_target = None;
             cx.notify();
             return;
         }
-        let place_before = self
-            .queue_ui
-            .drag_drop_target
-            .as_ref()
-            .filter(|(id, _, _)| id == target_job_id)
-            .map(|(_, before, _)| *before)
-            .unwrap_or(true);
-        self.move_waiting_queue_job(drag_job_id, target_job_id, waiting_ids, place_before, cx);
+        let _ = waiting_ids;
+        cx.notify();
     }
 
     pub(in crate::ui) fn move_waiting_queue_job(

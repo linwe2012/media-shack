@@ -419,7 +419,40 @@ impl Palette {
         match Self::mode() {
             MODE_LIGHT => rgb(0xFFFFFF),
             MODE_HIGH_CONTRAST => rgb(0x2E2E36),
-            _ => rgb(0x323236),
+            _ => rgb(0x232327),
+        }
+    }
+
+    pub fn seg_active_border() -> Rgba {
+        match Self::mode() {
+            MODE_LIGHT => rgba(0x00000028),
+            MODE_HIGH_CONTRAST => Self::accent(),
+            _ => {
+                if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) {
+                    rgba(0xF4F4F242)
+                } else {
+                    rgba(0xFFFFFF2A)
+                }
+            }
+        }
+    }
+
+    /// Unified selected pill surface: matches `seg_active` in Neutral mode so
+    /// segmented toggles and multi-select preset chips share the exact same highlight.
+    pub fn selected_surface() -> Rgba {
+        if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) {
+            Self::seg_active()
+        } else {
+            Self::accent_soft()
+        }
+    }
+
+    /// Unified selected pill border matching `selected_surface`.
+    pub fn selected_border() -> Rgba {
+        if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) {
+            Self::seg_active_border()
+        } else {
+            Self::accent_border()
         }
     }
 
@@ -532,11 +565,13 @@ impl Palette {
             let channel = |shift: u32| (((rgb >> shift) & 255) * 9 + target + 5) / 10;
             (channel(16) << 16) | (channel(8) << 8) | channel(0)
         };
-        for _ in 0..12 {
+        for _ in 0..16 {
             let light = Self::relative_luminance(color);
-            if light < 0.18 && !Self::is_light() {
+            if light < 0.21 && !Self::is_light() {
                 color = mix(color, 255);
             } else if light > 0.78 && Self::is_light() {
+                color = mix(color, 0);
+            } else if Self::is_light() && light > 0.18 && light < 0.21 {
                 color = mix(color, 0);
             } else {
                 break;
@@ -584,6 +619,8 @@ impl Palette {
         let base = Self::accent_rgb();
         let alpha = if Self::mode() == MODE_LIGHT {
             0x22
+        } else if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) && !Self::is_high_contrast() {
+            0x14
         } else {
             0x26
         };
@@ -609,7 +646,13 @@ impl Palette {
 
     pub fn accent_border() -> Rgba {
         let base = Self::accent_rgb();
-        let opacity = if Self::is_high_contrast() { 0xFF } else { 0x59 };
+        let opacity = if Self::is_high_contrast() {
+            0xFF
+        } else if ACCENT_IS_NEUTRAL.load(Ordering::Relaxed) && Self::mode() == MODE_DARK {
+            0x42
+        } else {
+            0x59
+        };
         rgba((base << 8) | opacity)
     }
 

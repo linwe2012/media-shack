@@ -332,7 +332,7 @@
     color: var(--text);
     font-size: 11px;
     font-weight: 500;
-    cursor: pointer;
+    cursor: default;
     line-height: 1.45;
     transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
   }
@@ -366,7 +366,7 @@
     border: none;
     background: transparent;
     color: var(--text);
-    cursor: pointer;
+    cursor: default;
     text-align: left;
     transition: background 120ms ease;
   }

@@ -69,7 +69,7 @@
       type="button"
       onclick={() => { zoom100 = !zoom100; void loadPair(); }}
     >{zoom100 ? "Fit" : "100%"}</button>
-    <label class="inline-row" style="gap:4px;font-size:12px;cursor:pointer;">
+    <label class="inline-row" style="gap:4px;font-size:12px;cursor: default;">
       <input
         type="checkbox"
         bind:checked={showDelta}

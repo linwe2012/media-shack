@@ -180,7 +180,7 @@
     border: 0;
     background: color-mix(in srgb, var(--text) 7%, var(--surface));
     color: var(--text);
-    cursor: pointer;
+    cursor: default;
     display: flex;
     align-items: center;
     justify-content: center;

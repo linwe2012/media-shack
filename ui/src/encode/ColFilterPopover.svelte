@@ -103,7 +103,7 @@
           </button>
         {/each}
       </div>
-      <label class="inline-row" style="gap:6px;font-size:11.5px;margin-top:2px;cursor:pointer;">
+      <label class="inline-row" style="gap:6px;font-size:11.5px;margin-top:2px;cursor: default;">
         <input
           id="col-pop-sinv"
           type="checkbox"

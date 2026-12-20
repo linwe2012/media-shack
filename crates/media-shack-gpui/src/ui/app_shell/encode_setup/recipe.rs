@@ -128,7 +128,6 @@ impl MediaShackApp {
                                 .child(
                                     div()
                                         .id("btn-reset-recipe")
-                                        .cursor_pointer()
                                         .text_color(Palette::accent_text())
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.transcode.custom_flags_input.update(
@@ -409,7 +408,7 @@ impl MediaShackApp {
                                                     })
                                                     .when(at_min, |d| d.opacity(0.45))
                                                     .when(!at_min, |d| {
-                                                        d.cursor_pointer()
+                                                        d
                                                             .hover(|s| {
                                                                 s.bg(Palette::hover_bg())
                                                                     .border_color(Palette::accent_border())
@@ -460,7 +459,7 @@ impl MediaShackApp {
                                                     })
                                                     .when(at_max, |d| d.opacity(0.45))
                                                     .when(!at_max, |d| {
-                                                        d.cursor_pointer()
+                                                        d
                                                             .hover(|s| {
                                                                 s.bg(Palette::hover_bg())
                                                                     .border_color(Palette::accent_border())
@@ -731,7 +730,6 @@ impl MediaShackApp {
                                                 .px(px(8.0))
                                                 .py(px(2.0))
                                                 .rounded_full()
-                                                .cursor_pointer()
                                                 .bg(Palette::accent_soft())
                                                 .border_1()
                                                 .border_color(Palette::accent_border())
@@ -796,7 +794,6 @@ impl MediaShackApp {
                                                         .w_full()
                                                         .px(px(10.0))
                                                         .rounded(px(8.0))
-                                                        .cursor_pointer()
                                                         .bg(Palette::surface())
                                                         .border_1()
                                                         .border_color(if tune_open {
@@ -853,7 +850,6 @@ impl MediaShackApp {
                                                                         .px(px(9.0))
                                                                         .py(px(6.0))
                                                                         .rounded(px(7.0))
-                                                                        .cursor_pointer()
                                                                         .text_xs()
                                                                         .font_weight(if on {
                                                                             FontWeight::MEDIUM
@@ -906,7 +902,6 @@ impl MediaShackApp {
                                                         .w_full()
                                                         .px(px(10.0))
                                                         .rounded(px(8.0))
-                                                        .cursor_pointer()
                                                         .bg(Palette::surface())
                                                         .border_1()
                                                         .border_color(if aq_open {
@@ -963,7 +958,6 @@ impl MediaShackApp {
                                                                         .px(px(9.0))
                                                                         .py(px(6.0))
                                                                         .rounded(px(7.0))
-                                                                        .cursor_pointer()
                                                                         .text_xs()
                                                                         .font_weight(if on {
                                                                             FontWeight::MEDIUM

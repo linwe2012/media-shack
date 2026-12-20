@@ -696,7 +696,6 @@ impl MediaShackApp {
                                                 .h(px(CTRL_BAR_HEIGHT))
                                                 .px(px(12.0))
                                                 .rounded(px(CTRL_BAR_RADIUS))
-                                                .cursor_pointer()
                                                 .bg(Palette::danger_soft())
                                                 .border_1()
                                                 .border_color(Palette::danger())
@@ -827,7 +826,6 @@ impl MediaShackApp {
                                                                             .px(px(6.0))
                                                                             .py(px(2.0))
                                                                             .rounded(px(5.0))
-                                                                            .cursor_pointer()
                                                                             .bg(Palette::surface())
                                                                             .border_1()
                                                                             .border_color(Palette::border())
@@ -854,7 +852,6 @@ impl MediaShackApp {
                                                                             .px(px(6.0))
                                                                             .py(px(2.0))
                                                                             .rounded(px(5.0))
-                                                                            .cursor_pointer()
                                                                             .bg(Palette::danger_soft())
                                                                             .border_1()
                                                                             .border_color(Palette::danger())
@@ -1000,7 +997,6 @@ impl MediaShackApp {
                                                                         .px(px(7.0))
                                                                         .py(px(2.5))
                                                                         .rounded(px(5.0))
-                                                                        .cursor_pointer()
                                                                         .bg(Palette::surface())
                                                                         .border_1()
                                                                         .border_color(Palette::border())
@@ -1025,7 +1021,6 @@ impl MediaShackApp {
                                                             .child(
                                                                 div()
                                                                     .id(SharedString::from(format!("bg-pol-en-{key}")))
-                                                                    .cursor_pointer()
                                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                                         let mut next = this.settings.bg_task_policy.clone();
                                                                         match key {
@@ -1150,7 +1145,6 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .py(px(2.0))
                                             .rounded(px(5.0))
-                                            .cursor_pointer()
                                             .bg(if filter == MessageCenterFilter::All {
                                                 Palette::accent_soft()
                                             } else {
@@ -1175,7 +1169,6 @@ impl MediaShackApp {
                                             .px(px(7.0))
                                             .py(px(2.0))
                                             .rounded(px(5.0))
-                                            .cursor_pointer()
                                             .bg(if filter == MessageCenterFilter::Errors {
                                                 Palette::danger_soft()
                                             } else {
@@ -1201,7 +1194,6 @@ impl MediaShackApp {
                                                 .px(px(7.0))
                                                 .py(px(2.0))
                                                 .rounded(px(5.0))
-                                                .cursor_pointer()
                                                 .hover(|s| s.bg(Palette::hover_bg()))
                                                 .text_size(px(11.0))
                                                 .text_color(Palette::muted())
@@ -1217,7 +1209,6 @@ impl MediaShackApp {
                                             .id("msg-center-close")
                                             .p(px(3.0))
                                             .rounded(px(5.0))
-                                            .cursor_pointer()
                                             .hover(|s| s.bg(Palette::hover_bg()))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.message_center_open = false;
@@ -1308,7 +1299,6 @@ impl MediaShackApp {
                                                             .px(px(6.0))
                                                             .py(px(1.5))
                                                             .rounded(px(4.0))
-                                                            .cursor_pointer()
                                                             .border_1()
                                                             .border_color(Palette::border())
                                                             .hover(|s| s.bg(Palette::hover_bg()))
@@ -1327,7 +1317,6 @@ impl MediaShackApp {
                                                             .id(SharedString::from(format!("msg-del-{}", entry.id)))
                                                             .p(px(2.0))
                                                             .rounded(px(4.0))
-                                                            .cursor_pointer()
                                                             .hover(|s| s.bg(Palette::hover_bg()))
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.message_history.retain(|m| m.id != id_remove);

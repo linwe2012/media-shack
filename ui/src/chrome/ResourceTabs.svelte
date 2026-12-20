@@ -1,10 +1,127 @@
 <script lang="ts">
+  import { flushSync } from 'svelte';
   import { chromeState } from './chrome.svelte';
   import SettingsIcon from './SettingsIcon.svelte';
 
   let stripEl = $state<HTMLDivElement | null>(null);
   let canScrollLeft = $state(false);
   let canScrollRight = $state(false);
+  let draggingTabId = $state<string | null>(null);
+  let dragOffsetX = $state(0);
+  let suppressNextClickTabId: string | null = null;
+
+  function applyTabOrderLocally(orderedIds: string[]) {
+    const byId = new Map(chromeState.tabs.map((t) => [t.id, t]));
+    const next = orderedIds.map((id) => byId.get(id)).filter((t): t is NonNullable<typeof t> => Boolean(t));
+    for (const tab of chromeState.tabs) {
+      if (!next.includes(tab)) next.push(tab);
+    }
+    chromeState.tabs = next;
+  }
+
+  function startTabPointerDrag(e: PointerEvent, tabId: string) {
+    if (e.button !== 0 || chromeState.tabs.length < 2) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('.tab-close, .tab-prog-pill')) return;
+    e.stopPropagation();
+
+    let anchorX = e.clientX;
+    let activeDrag = false;
+    const initialOrder = chromeState.tabs.map((t) => t.id);
+    let orderChanged = false;
+
+    const onMove = (ev: PointerEvent) => {
+      if (!activeDrag) {
+        if (Math.abs(ev.clientX - anchorX) < 5) return;
+        activeDrag = true;
+        draggingTabId = tabId;
+        window.getSelection()?.removeAllRanges();
+      }
+      const strip = stripEl;
+      if (!strip) return;
+      dragOffsetX = ev.clientX - anchorX;
+      const tabEls = Array.from(strip.querySelectorAll<HTMLElement>('[data-tab-qid]'));
+      const curIdx = chromeState.tabs.findIndex((t) => t.id === tabId);
+      if (curIdx < 0) return;
+      const dragEl = tabEls.find((el) => el.dataset.tabQid === tabId);
+      const prevLeft = dragEl ? dragEl.getBoundingClientRect().left - dragOffsetX : 0;
+
+      let targetIdx = curIdx;
+      for (let i = 0; i < tabEls.length; i++) {
+        const el = tabEls[i];
+        const id = el.dataset.tabQid;
+        if (!id || id === tabId) continue;
+        const rect = el.getBoundingClientRect();
+        const midX = rect.left + rect.width / 2;
+        if (i < curIdx && ev.clientX < midX) {
+          targetIdx = i;
+          break;
+        }
+        if (i > curIdx && ev.clientX > midX) {
+          targetIdx = i;
+        }
+      }
+
+      if (targetIdx !== curIdx) {
+        const ids = chromeState.tabs.map((t) => t.id);
+        const [moved] = ids.splice(curIdx, 1);
+        ids.splice(targetIdx, 0, moved);
+        orderChanged = true;
+        flushSync(() => {
+          applyTabOrderLocally(ids);
+        });
+        const updatedEl = strip.querySelector<HTMLElement>(`[data-tab-qid="${CSS.escape(tabId)}"]`);
+        if (updatedEl) {
+          const nextLeft = updatedEl.getBoundingClientRect().left - dragOffsetX;
+          anchorX += nextLeft - prevLeft;
+          dragOffsetX = ev.clientX - anchorX;
+        }
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && activeDrag) {
+        onCancel();
+      }
+    };
+
+    const onUp = () => {
+      cleanup();
+      if (activeDrag) {
+        suppressNextClickTabId = tabId;
+        requestAnimationFrame(() => {
+          if (suppressNextClickTabId === tabId) suppressNextClickTabId = null;
+        });
+        const finalOrder = chromeState.tabs.map((t) => t.id);
+        if (orderChanged && finalOrder.some((id, i) => id !== initialOrder[i])) {
+          chromeState.onReorderTabs?.(finalOrder);
+        }
+      }
+      draggingTabId = null;
+      dragOffsetX = 0;
+    };
+
+    const onCancel = () => {
+      cleanup();
+      if (orderChanged) {
+        applyTabOrderLocally(initialOrder);
+      }
+      draggingTabId = null;
+      dragOffsetX = 0;
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('keydown', onKeyDown);
+  }
 
   function updateScrollChevrons() {
     const el = stripEl;
@@ -80,8 +197,25 @@
         class:chrome-tab-active={tab.active}
         class:chrome-tab-inactive={!tab.active}
         class:hide-divider={tab.hideDivider}
+        class:is-dragging={draggingTabId === tab.id}
+        style:transform={draggingTabId === tab.id ? `translateX(${dragOffsetX}px)` : undefined}
+        onpointerdown={(e) => startTabPointerDrag(e, tab.id)}
       >
-        <button type="button" role="tab" class="tab-select-btn" aria-selected={tab.active} onmousedown={(e) => e.stopPropagation()} onclick={tab.select} ondblclick={tab.rename}>
+        <button
+          type="button"
+          role="tab"
+          class="tab-select-btn"
+          aria-selected={tab.active}
+          onmousedown={(e) => e.stopPropagation()}
+          onclick={() => {
+            if (suppressNextClickTabId === tab.id) {
+              suppressNextClickTabId = null;
+              return;
+            }
+            tab.select();
+          }}
+          ondblclick={tab.rename}
+        >
           <span class="tab-mode-icon" style:color={tab.highlightIcon ? '#F59E0B' : undefined} title={tab.modeLabel}>
             {#if tab.busy}<span class="dot pulse" style:margin-right="2px"></span>{/if}
             <svg aria-hidden="true" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -177,7 +311,7 @@
     border-radius: 6px;
     background: var(--surface-2);
     color: var(--muted);
-    cursor: pointer;
+    cursor: default;
     -webkit-app-region: no-drag;
   }
   .tabs-scroll-btn:hover {
