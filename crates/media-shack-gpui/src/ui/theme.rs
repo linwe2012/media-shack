@@ -523,9 +523,9 @@ impl Palette {
         }
     }
 
-    /// A switch thumb is a physical indicator, not text on a primary button.
-    /// Bound only the track luminance to keep a white thumb distinguishable
-    /// even for custom black/white accents. Matched by Tauri's switch token.
+    /// Keep the active switch track true to the accent (only nudging near-black
+    /// accents in dark mode or near-white accents in light mode off the surface)
+    /// and pair it with a high-contrast black or white thumb. Matched by Tauri.
     fn switch_track_rgb() -> u32 {
         let mut color = Self::accent_rgb();
         let mix = |rgb: u32, target: u32| {
@@ -534,15 +534,28 @@ impl Palette {
         };
         for _ in 0..12 {
             let light = Self::relative_luminance(color);
-            if light > 0.29 {
-                color = mix(color, 0);
-            } else if light < 0.18 && !Self::is_light() {
+            if light < 0.18 && !Self::is_light() {
                 color = mix(color, 255);
+            } else if light > 0.78 && Self::is_light() {
+                color = mix(color, 0);
             } else {
                 break;
             }
         }
         color
+    }
+
+    fn switch_thumb_on_rgb() -> u32 {
+        let track_lum = Self::relative_luminance(Self::switch_track_rgb());
+        let dark_lum = Self::relative_luminance(0x141414);
+        let contrast_white = 1.05 / (track_lum + 0.05);
+        let contrast_dark =
+            (track_lum.max(dark_lum) + 0.05) / (track_lum.min(dark_lum) + 0.05);
+        if contrast_dark >= contrast_white {
+            0x141414
+        } else {
+            0xFFFFFF
+        }
     }
 
     pub fn focus_ring() -> Vec<BoxShadow> {
@@ -557,6 +570,10 @@ impl Palette {
 
     pub fn switch_track() -> Rgba {
         rgb(Self::switch_track_rgb())
+    }
+
+    pub fn switch_thumb_on() -> Rgba {
+        rgb(Self::switch_thumb_on_rgb())
     }
 
     pub fn accent() -> Rgba {
@@ -807,11 +824,20 @@ mod tests {
             let neutral = Palette::relative_luminance(Palette::accent_rgb());
             assert!(if mode == "light" { neutral < 0.04 } else { neutral > 0.85 });
             assert_ne!(Palette::accent_text(), Palette::muted());
+            let neutral_track = Palette::relative_luminance(Palette::switch_track_rgb());
+            if mode != "light" {
+                assert!(neutral_track > 0.85, "neutral dark switch track should stay bright white");
+                assert_eq!(Palette::switch_thumb_on_rgb(), 0x141414);
+            }
             for accent in ["neutral", "sage", "amber", "#000000", "#ffffff", "#3B82F6"] {
                 Palette::set_accent_key(accent, None);
-                let lum = Palette::relative_luminance(Palette::switch_track_rgb());
-                assert!(1.05 / (lum + 0.05) >= 3.0, "{mode}/{accent}");
-                assert!(mode == "light" || lum >= 0.18, "{mode}/{accent}");
+                let track_lum = Palette::relative_luminance(Palette::switch_track_rgb());
+                let thumb_lum = Palette::relative_luminance(Palette::switch_thumb_on_rgb());
+                let contrast =
+                    (track_lum.max(thumb_lum) + 0.05) / (track_lum.min(thumb_lum) + 0.05);
+                assert!(contrast >= 4.5, "{mode}/{accent} contrast={contrast}");
+                assert!(mode == "light" || track_lum >= 0.18, "{mode}/{accent}");
+                assert!(mode != "light" || track_lum <= 0.78, "{mode}/{accent}");
             }
         }
         reset_palette_defaults();

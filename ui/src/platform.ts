@@ -348,8 +348,9 @@ export function startPlatform() {
     return 0.2126 * ch(rgb.r) + 0.7152 * ch(rgb.g) + 0.0722 * ch(rgb.b);
   }
 
-  // Keep the thumb white without sacrificing contrast on bright or custom
-  // colors. Bound just this track, not button text or the user's saved accent.
+  // Keep the active switch track true to the accent (only nudging near-black
+  // accents in dark mode or near-white accents in light mode off the surface)
+  // and pick a high-contrast black or white thumb against the track.
   function syncAccentTokens() {
     const root = document.documentElement;
     const color = getComputedStyle(root).getPropertyValue("--accent-solid").trim();
@@ -358,12 +359,17 @@ export function startPlatform() {
     const dark = isEffectiveDark();
     for (let i = 0; i < 12; i++) {
       const light = relativeLuminance(track);
-      const target = light > 0.29 ? 0 : dark && light < 0.18 ? 255 : null;
+      const target = dark && light < 0.18 ? 255 : !dark && light > 0.78 ? 0 : null;
       if (target === null) break;
       const channel = (v: number) => Math.round((v * 9 + target) / 10);
       track = { r: channel(track.r), g: channel(track.g), b: channel(track.b) };
     }
+    const trackLum = relativeLuminance(track);
+    const darkThumbLum = relativeLuminance({ r: 20, g: 20, b: 20 });
+    const contrastWhite = 1.05 / (trackLum + 0.05);
+    const contrastDark = (Math.max(trackLum, darkThumbLum) + 0.05) / (Math.min(trackLum, darkThumbLum) + 0.05);
     root.style.setProperty("--switch-track", rgbToHex(track.r, track.g, track.b));
+    root.setAttribute("data-switch-thumb-dark", contrastDark >= contrastWhite ? "true" : "false");
   }
 
   function applyCustomAccentVars(hex) {

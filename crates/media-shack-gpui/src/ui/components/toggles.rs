@@ -37,7 +37,17 @@ pub fn render_toggle_pill(on: bool) -> impl IntoElement {
                 .border_color(Palette::border_strong())
                 .hover(|h| h.border_color(Palette::muted()))
         })
-        .child(div().w(px(15.0)).h(px(15.0)).rounded_full().bg(rgb(0xFFFFFF)))
+        .child(
+            div()
+                .w(px(15.0))
+                .h(px(15.0))
+                .rounded_full()
+                .bg(if on {
+                    Palette::switch_thumb_on()
+                } else {
+                    rgb(0xFFFFFF)
+                }),
+        )
 }
 
 /// Apply keyboard and accessibility behavior to the row that owns the

@@ -662,6 +662,10 @@ input[type="checkbox"].switch-chk:checked {
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
+:root[data-switch-thumb-dark="true"] input[type="checkbox"].switch-chk:checked {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7.5' fill='%23141414'/%3E%3C/svg%3E");
+}
+
 input[type="checkbox"].switch-chk:hover:enabled {
   border-color: var(--text-muted);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--text) 20%, transparent);
