@@ -1262,7 +1262,7 @@
   bottom: calc(100% + 6px);
   left: 50%;
   transform: translateX(-50%);
-  width: min(560px, calc(100vw - 32px));
+  width: min(520px, calc(100vw - 32px));
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: 10px;
@@ -1276,17 +1276,17 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
+  gap: 10px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-elevated);
 }
 
 .status-bar-lineage-popover .lineage-sources-drawer {
   margin-top: 0;
-  padding: 10px 14px 12px;
+  padding: 6px 10px 8px;
   border-top: none;
-  gap: 8px;
+  gap: 6px;
 }
 
 .status-bar-lineage-popover .lineage-source-row {
@@ -1294,7 +1294,7 @@
 }
 
 .status-bar-lineage-popover .lineage-sources-empty {
-  padding: 16px 14px;
+  padding: 12px;
 }
 
 .status-lineage-pop-title {
@@ -1317,20 +1317,20 @@
   padding: 0 10px;
   gap: 5px;
   border-radius: 8px;
-  background: var(--accent);
-  border: 1px solid var(--accent);
-  color: var(--accent-fg);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   display: inline-flex;
   align-items: center;
   justify-content: center;
 }
 
 .status-lineage-rescan-btn:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-  color: var(--accent-fg);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--text);
 }
 
 .status-bar-encode-wrap {

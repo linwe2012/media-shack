@@ -488,14 +488,9 @@ impl MediaShackApp {
                                     this.settings.tools_modal_open = true;
                                     cx.notify();
                                 }))
-                                .child(status_dot(
-                                    6.0,
-                                    if tools_ok {
-                                        Palette::ok()
-                                    } else {
-                                        Palette::danger()
-                                    },
-                                ))
+                                .when(!tools_ok, |el| {
+                                    el.child(status_dot(6.0, Palette::danger()))
+                                })
                                 .child(tools_label),
                         )
                         .child(status_bar_sep())

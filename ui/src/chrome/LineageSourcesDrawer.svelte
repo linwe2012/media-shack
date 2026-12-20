@@ -92,49 +92,49 @@
 </script>
 
 <div class="lineage-sources-drawer">
-  <div class="lineage-sources-search-row">
-    <div class="lineage-search-wrap">
-      <svg
-        class="lineage-search-icon"
-        width="12"
-        height="12"
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        aria-hidden="true"
-      >
-        <circle cx="11" cy="11" r="8" />
-        <line x1="21" y1="21" x2="16.65" y2="16.65" />
-      </svg>
-      <input
-        type="search"
-        class="lineage-search-input"
-        placeholder="Search source paths…"
-        aria-label="Search source paths"
-        value={query}
-        oninput={handleQueryInput}
-      />
-      {#if query}
-        <button
-          type="button"
-          class="lineage-search-clear"
-          title="Clear search"
-          aria-label="Clear source search"
-          onclick={clearQuery}
-        >×</button>
+  {#if sources.length > 3 || query.trim()}
+    <div class="lineage-sources-search-row">
+      <div class="lineage-search-wrap">
+        <svg
+          class="lineage-search-icon"
+          width="12"
+          height="12"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="11" cy="11" r="8" />
+          <line x1="21" y1="21" x2="16.65" y2="16.65" />
+        </svg>
+        <input
+          type="search"
+          class="lineage-search-input"
+          placeholder="Search source paths…"
+          aria-label="Search source paths"
+          value={query}
+          oninput={handleQueryInput}
+        />
+        {#if query}
+          <button
+            type="button"
+            class="lineage-search-clear"
+            title="Clear search"
+            aria-label="Clear source search"
+            onclick={clearQuery}
+          >×</button>
+        {/if}
+      </div>
+      {#if query.trim()}
+        <span class="lineage-search-count tabular-nums muted">
+          {filtered.length.toLocaleString()} / {sources.length.toLocaleString()}
+        </span>
       {/if}
     </div>
-    <span class="lineage-search-count tabular-nums muted">
-      {#if query.trim()}
-        {filtered.length.toLocaleString()} / {sources.length.toLocaleString()}
-      {:else}
-        {sources.length.toLocaleString()} {sources.length === 1 ? "source" : "sources"}
-      {/if}
-    </span>
-  </div>
+  {/if}
 
   {#if filtered.length === 0}
     <div class="lineage-sources-empty muted">

@@ -1540,22 +1540,26 @@
                 <div class="status-lineage-pop-head">
                   <div class="status-lineage-pop-title">
                     <strong>Sources</strong>
-                    <span class="muted tabular-nums">{chromeState.lineage.sources.length} {chromeState.lineage.sources.length === 1 ? 'source' : 'sources'} · {chromeState.lineage.totalBytesLabel}</span>
+                    {#if chromeState.lineage.sources.length > 1}
+                      <span class="muted tabular-nums">{chromeState.lineage.sources.length} sources · {chromeState.lineage.totalBytesLabel}</span>
+                    {/if}
                   </div>
                   <div class="status-lineage-pop-actions">
                     <AddMediaButtons
                       onAddFiles={() => { lineagePopoverOpen = false; chromeState.lineage?.addFiles(); }}
                       onAddFolder={() => { lineagePopoverOpen = false; chromeState.lineage?.addFolder(); }}
                     />
-                    <button
-                      type="button"
-                      class="btn btn-secondary status-lineage-rescan-btn"
-                      disabled={chromeState.lineage.rescanning}
-                      onclick={() => chromeState.lineage?.rescan()}
-                    >
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
-                      <span>{chromeState.lineage.rescanning ? 'Rescanning…' : 'Rescan All'}</span>
-                    </button>
+                    {#if chromeState.lineage.sources.length > 1}
+                      <button
+                        type="button"
+                        class="btn btn-secondary status-lineage-rescan-btn"
+                        disabled={chromeState.lineage.rescanning}
+                        onclick={() => chromeState.lineage?.rescan()}
+                      >
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36" /><polyline points="21 3 21 9 15 9" /></svg>
+                        <span>{chromeState.lineage.rescanning ? 'Rescanning…' : 'Rescan All'}</span>
+                      </button>
+                    {/if}
                   </div>
                 </div>
                 {#if chromeState.lineage.sources.length > 0}
@@ -1604,13 +1608,13 @@
           <span class="status-bar-sep" aria-hidden="true"></span>
         {/if}
         <StatusBarItem id="btn-tools-status" className="status-bar-hidable-tools" title="Inspect or locate FFmpeg and ffprobe">
-          <span
-            class="status-bar-dot"
-            class:ok={chromeState.footer.toolsTone === "ok"}
-            class:err={chromeState.footer.toolsTone === "err"}
-            id="tool-dot"
-            aria-hidden="true"
-          ></span>
+          {#if chromeState.footer.toolsTone === "err"}
+            <span
+              class="status-bar-dot err"
+              id="tool-dot"
+              aria-hidden="true"
+            ></span>
+          {/if}
           <span id="tool-label">{chromeState.footer.toolsLabel}</span>
         </StatusBarItem>
         {#if settingsView.showStatusBar}

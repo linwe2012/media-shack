@@ -378,11 +378,12 @@
           {:else if modal.body.kind === "tools"}
             {@const t = modal.body.state}
             {#if t.caps}
+              <p style="display:flex;align-items:center;gap:7px;margin-bottom:8px;"><span class="status-bar-dot ok" aria-hidden="true"></span><strong>FFmpeg &amp; ffprobe ready</strong></p>
               <p><strong>ffmpeg:</strong> <span class="mono">{t.caps.ffmpegPath}</span><br /><span class="muted">{t.caps.ffmpegVersion}</span></p>
               <p><strong>ffprobe:</strong> <span class="mono">{t.caps.ffprobePath}</span><br /><span class="muted">{t.caps.ffprobeVersion}</span></p>
               <p><strong>Available encoders:</strong> {t.caps.codecsLabel}</p>
             {:else}
-              <p><strong>Status:</strong> {t.statusError}</p>
+              <p style="display:flex;align-items:center;gap:7px;margin-bottom:8px;"><span class="status-bar-dot err" aria-hidden="true"></span><strong>Status:</strong> {t.statusError}</p>
               {#if t.repairHint}
                 <p>{t.repairHint}</p>
               {/if}
