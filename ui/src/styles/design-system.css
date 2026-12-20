@@ -1,0 +1,620 @@
+/* ==========================================================================
+   Media Shack Unified Composable Design System
+   Compose base class + size + variant + shape modifiers without page overrides.
+   Height scale: sm = 24px (6px radius), md = 30px (8px radius), lg = 34px (8px radius).
+   ========================================================================== */
+
+/* ---------- 1. Buttons ---------- */
+.btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: default;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.btn.btn-sm {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
+.btn.btn-md {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  gap: 6px;
+}
+
+.btn.btn-lg {
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  gap: 6px;
+}
+
+.btn.btn-icon {
+  width: 30px;
+  padding: 0;
+}
+
+.btn.btn-icon.btn-sm {
+  width: 24px;
+  padding: 0;
+}
+
+.btn.btn-icon.btn-lg {
+  width: 34px;
+  padding: 0;
+}
+
+.btn.btn-pill {
+  border-radius: 999px;
+}
+
+.btn.btn-primary,
+.btn.btn-accent {
+  background: var(--accent-solid, var(--accent));
+  border-color: var(--accent-solid, var(--accent));
+  color: var(--accent-solid-text, var(--accent-fg));
+  font-weight: 600;
+}
+
+.btn.btn-primary:hover:not(:disabled),
+.btn.btn-accent:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+
+.btn.btn-secondary {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.btn.btn-secondary:hover:not(:disabled) {
+  background: var(--surface-3, color-mix(in srgb, var(--text) 10%, var(--surface-2)));
+  border-color: var(--border-strong);
+}
+
+.btn.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text);
+}
+
+.btn.btn-ghost:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+  border-color: transparent;
+}
+
+.btn.btn-accent-soft {
+  background: var(--accent-soft, color-mix(in srgb, var(--accent-solid, var(--accent)) 14%, transparent));
+  border-color: var(--accent-border, color-mix(in srgb, var(--accent-solid, var(--accent)) 36%, transparent));
+  color: var(--accent-text, var(--accent));
+}
+
+.btn.btn-accent-soft:hover:not(:disabled) {
+  border-color: var(--accent-solid, var(--accent));
+}
+
+.btn.btn-warn {
+  background: var(--warn);
+  border-color: var(--warn);
+  color: #141414;
+  font-weight: 600;
+}
+
+.btn.btn-warn:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.btn.btn-danger {
+  background: var(--danger, var(--err));
+  border-color: var(--danger, var(--err));
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.btn.btn-danger:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.btn.btn-danger-outline {
+  background: transparent;
+  border-color: var(--danger, var(--err));
+  color: var(--danger, var(--err));
+}
+
+.btn.btn-danger-outline:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger, var(--err)) 12%, transparent);
+}
+
+/* ---------- 2. Segmented Controls (Tracked vs Bare) ---------- */
+.seg,
+.mode-switcher {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: var(--seg-pad, 2px);
+  gap: var(--seg-gap, 2px);
+  border-radius: var(--seg-radius-outer, 8px);
+  background: var(--surface-2);
+  border: 1px solid var(--seg-track-border, var(--border));
+  box-sizing: border-box;
+}
+
+.seg.seg-bare,
+.mode-switcher.mode-switcher-bare {
+  background: transparent;
+  border-color: transparent;
+  padding: 0;
+  gap: 3px;
+}
+
+.seg.seg-sm,
+.mode-switcher.mode-switcher-sm {
+  min-height: 24px;
+  border-radius: 6px;
+}
+
+.seg.seg-sm .tab-mode-btn,
+.mode-switcher.mode-switcher-sm .tab-mode-btn {
+  height: 20px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 5px;
+}
+
+.seg.seg-bare .tab-mode-btn.active,
+.mode-switcher.mode-switcher-bare .tab-mode-btn.active {
+  box-shadow: none;
+}
+
+/* Workspace Mode Rail (Explore / Transcode / Playground / Edit / Organize / Repair):
+   Settings-style bare pill chips with preserved icon & per-mode accent coloring. */
+:root:not([data-theme="high-contrast"]) .workspace-mode-rail,
+:root:not([data-theme="high-contrast"]) .action-bar .mode-switcher.workspace-mode-rail {
+  background: transparent;
+  border-color: transparent;
+  padding: 0;
+  gap: 4px;
+  height: auto;
+}
+
+.workspace-mode-rail .tab-mode-btn,
+.action-bar .mode-switcher.workspace-mode-rail .tab-mode-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: none;
+}
+
+.workspace-mode-rail .tab-mode-btn:not(.active):hover,
+.action-bar .mode-switcher.workspace-mode-rail .tab-mode-btn:not(.active):hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
+:root:not([data-theme="high-contrast"]) .workspace-mode-rail .tab-mode-btn.active,
+:root:not([data-theme="high-contrast"]) .action-bar .mode-switcher.workspace-mode-rail .tab-mode-btn.active {
+  background: color-mix(in srgb, var(--mode-hue, var(--accent-solid)) 14%, transparent);
+  border-color: color-mix(in srgb, var(--mode-hue, var(--accent-solid)) 38%, transparent);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: none;
+}
+
+:root:not([data-theme="high-contrast"]) .workspace-mode-rail .tab-mode-btn.active svg {
+  color: var(--mode-hue, var(--accent-solid));
+}
+
+/* ---------- 3. Switches ---------- */
+.switch-chk.switch-sm {
+  width: 30px;
+  height: 16px;
+}
+
+/* ---------- 4. Sliders & Quick-Value Presets ---------- */
+.ui-slider-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ui-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.ui-slider-label {
+  color: var(--muted, var(--text-muted));
+  font-weight: 500;
+}
+
+.ui-slider-val {
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    to right,
+    var(--accent-solid, var(--accent)) 0%,
+    var(--accent-solid, var(--accent)) var(--range-pct, 0%),
+    var(--surface-3, var(--border)) var(--range-pct, 0%),
+    var(--surface-3, var(--border)) 100%
+  );
+  outline: none;
+  margin: 6px 0;
+}
+
+.ui-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #ffffff;
+  border: 2px solid var(--accent-solid, var(--accent));
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  transition: transform 100ms ease;
+}
+
+.ui-slider:hover:not(:disabled)::-webkit-slider-thumb {
+  transform: scale(1.08);
+}
+
+.ui-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ui-slider-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ui-slider-preset {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted, var(--text-muted));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.ui-slider-preset:hover:not(:disabled) {
+  background: var(--surface-3, var(--surface));
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.ui-slider-preset.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+/* ---------- 5. Single-Item Selectors (<select>) ---------- */
+.ui-select {
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: default;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.ui-select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+}
+
+.ui-select:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ui-select.ui-select-sm {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11.5px;
+}
+
+.ui-select.ui-select-lg {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+/* ---------- 6. Multi-Item Selectors (Checkboxes & Filter Chips) ---------- */
+.ui-checkbox {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent-solid, var(--accent));
+  border-radius: 4px;
+  margin: 0;
+  flex-shrink: 0;
+}
+
+.ui-chip {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted, var(--text-muted));
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: default;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+
+.ui-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.ui-chip.ui-chip-md {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.ui-chip.ui-chip-pill {
+  border-radius: 999px;
+}
+
+.ui-chip.is-active,
+.ui-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+/* ---------- 7. Boxed Inputs & Search Boxes ---------- */
+/* NOTE: Seamless / specially designed inline inputs in the video list table and
+   filter page intentionally keep their dedicated custom styles and are not overridden here. */
+.ui-input {
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.3;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.ui-input:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.ui-input:focus {
+  border-color: var(--accent-border, var(--accent));
+}
+
+.ui-input.ui-input-sm {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+}
+
+.ui-input.ui-input-lg {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.ui-search-box {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  transition: border-color 120ms ease;
+}
+
+.ui-search-box:focus-within,
+.ui-search-box.has-query {
+  border-color: var(--accent-border, var(--accent));
+}
+
+.ui-search-box.ui-search-box-sm {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+}
+
+.ui-search-box.ui-search-box-lg {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+}
+
+.ui-search-box-icon {
+  color: var(--muted, var(--text-muted));
+  flex-shrink: 0;
+}
+
+.ui-search-box-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none !important;
+  background: transparent !important;
+  color: var(--text);
+  font-size: 12px;
+  padding: 0 !important;
+  outline: none !important;
+}
+
+.ui-search-box-kbd {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted, var(--text-muted));
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.ui-search-box-count {
+  font-size: 10.5px;
+  color: var(--muted, var(--text-muted));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ui-search-box-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted, var(--text-muted));
+  cursor: default;
+}
+
+.ui-search-box-clear:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+}
+
+/* ---------- 8. Badges / Pills / Tags ---------- */
+.ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  background: var(--surface-2);
+  color: var(--muted, var(--text-muted));
+}
+
+.ui-badge.ui-badge-sm {
+  padding: 1px 6px;
+  font-size: 10px;
+}
+
+.ui-badge.ui-badge-md {
+  padding: 2px 8px;
+  font-size: 11.5px;
+}
+
+.ui-badge.ui-badge-neutral {
+  background: var(--surface-2);
+  border-color: var(--border);
+  color: var(--muted, var(--text-muted));
+}
+
+.ui-badge.ui-badge-accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.ui-badge.ui-badge-ok {
+  background: color-mix(in srgb, var(--ok) 15%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+  color: var(--ok);
+}
+
+.ui-badge.ui-badge-warn {
+  background: color-mix(in srgb, var(--warn) 15%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 34%, transparent);
+  color: var(--warn);
+}
+
+.ui-badge.ui-badge-danger {
+  background: color-mix(in srgb, var(--danger, var(--err)) 15%, transparent);
+  border-color: color-mix(in srgb, var(--danger, var(--err)) 36%, transparent);
+  color: var(--danger, var(--err));
+}

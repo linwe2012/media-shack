@@ -28,9 +28,9 @@ impl MediaShackApp {
             (TabType::Repair, "Repair"),
         ];
         let track = if empty {
-            seg_track_bar().justify_center().max_w_full()
+            seg_bare_bar().justify_center().max_w_full()
         } else {
-            seg_track().flex_shrink_0()
+            seg_bare_bar().flex_shrink_0()
         };
         track
             .id(if empty {
@@ -49,46 +49,79 @@ impl MediaShackApp {
                 let selected = active_mode == Some(mode);
                 let show_label = !compact || selected;
                 let high_contrast = selected && Palette::is_high_contrast();
-                segmented::seg_option_base(
-                    SharedString::from(format!("{prefix}-{label}")),
-                    selected,
-                    false,
-                    cx.listener(move |app, _, _, cx| app.switch_active_tab_mode(mode, cx)),
-                )
-                .when(matches!(mode, TabType::Edit | TabType::Playground), |el| {
-                    el.on_drop(cx.listener(move |app, drag: &WorkspaceDrag, window, cx| {
-                        app.accept_workspace_drag(
-                            drag,
-                            None,
-                            mode == TabType::Playground,
-                            window,
-                            cx,
-                        );
-                    }))
-                })
-                .debug_selector(|| format!("{prefix}-{label}"))
-                .role(Role::Tab)
-                .aria_label(label)
-                .aria_selected(selected)
-                .tooltip(shell_tooltip(mode_full_label(mode)))
-                .gap(px(5.0))
-                .px(px(if compact { 7.0 } else { 9.0 }))
-                .rounded(px(CTRL_BAR_INNER_RADIUS))
-                .when(high_contrast, |el| {
-                    el.bg(Palette::accent()).text_color(Palette::accent_fg())
-                })
-                .child(lucide_icon(
-                    mode_icon_name(mode),
-                    13.0,
-                    if high_contrast {
+                let mode_col = mode_accent_color(mode);
+                div()
+                    .id(SharedString::from(format!("{prefix}-{label}")))
+                    .debug_selector(|| format!("{prefix}-{label}"))
+                    .role(Role::Tab)
+                    .aria_label(label)
+                    .aria_selected(selected)
+                    .tab_index(0)
+                    .focus_visible(|s| s.shadow(Palette::focus_ring()))
+                    .tooltip(shell_tooltip(mode_full_label(mode)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .h(px(28.0))
+                    .px(px(if compact { 8.0 } else { 10.0 }))
+                    .rounded_full()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .bg(if high_contrast {
+                        Palette::accent()
+                    } else if selected {
+                        mode_col.opacity(0.14)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if high_contrast {
+                        Palette::accent()
+                    } else if selected {
+                        mode_col.opacity(0.38)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_color(if high_contrast {
                         Palette::accent_fg()
                     } else if selected {
-                        mode_accent_color(mode)
+                        Palette::text()
                     } else {
                         Palette::muted()
-                    },
-                ))
-                .when(show_label, |el| el.child(label))
+                    })
+                    .when(!selected, |el| {
+                        el.hover(|s| s.bg(Palette::hover_bg()).text_color(Palette::text()))
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| app.switch_active_tab_mode(mode, cx)))
+                    .when(matches!(mode, TabType::Edit | TabType::Playground), |el| {
+                        el.on_drop(cx.listener(move |app, drag: &WorkspaceDrag, window, cx| {
+                            app.accept_workspace_drag(
+                                drag,
+                                None,
+                                mode == TabType::Playground,
+                                window,
+                                cx,
+                            );
+                        }))
+                    })
+                    .child(lucide_icon(
+                        mode_icon_name(mode),
+                        13.0,
+                        if high_contrast {
+                            Palette::accent_fg()
+                        } else if selected {
+                            mode_col
+                        } else {
+                            Palette::muted()
+                        },
+                    ))
+                    .when(show_label, |el| el.child(label))
             }))
     }
 
@@ -273,69 +306,48 @@ impl MediaShackApp {
                             .map(|t| t.pause_after_current)
                             .unwrap_or(false);
                         el.child(
-                            div()
-                                .id("btn-pause-after")
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .h(px(CTRL_BAR_HEIGHT))
-                                .px(px(10.0))
-                                .rounded(px(CTRL_BAR_RADIUS))
-                                .bg(if pause_scheduled {
-                                    Palette::surface_elevated()
+                            ui_button_with_icon(
+                                "btn-pause-after",
+                                IconName::Pause,
+                                if pause_scheduled {
+                                    "Cancel pause"
                                 } else {
-                                    Palette::surface()
-                                })
-                                .hover(|s| s.bg(Palette::surface_elevated()))
-                                .border_1()
-                                .border_color(Palette::border())
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(Palette::text())
-                                .tooltip(shell_tooltip(if pause_scheduled {
-                                    "Cancel pausing after the current file"
+                                    "Pause after current"
+                                },
+                                ButtonSize::Md,
+                                if pause_scheduled {
+                                    ButtonVariant::AccentSoft
                                 } else {
-                                    "Pause queue after the current file finishes"
-                                }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    ButtonVariant::Secondary
+                                },
+                                cx.listener(move |this, _, _, cx| {
                                     if let Some(ref id) = qid_pause {
                                         if let Err(err) = this.backend.pause_after_current(id) {
                                             this.set_error(err);
                                         }
                                         this.reload_meta_only(cx);
                                     }
-                                }))
-                                .child(lucide_icon(IconName::Pause, 12.5, Palette::muted()))
-                                .child(if pause_scheduled {
-                                    "Cancel pause"
-                                } else {
-                                    "Pause after current"
                                 }),
+                            )
+                            .tooltip(shell_tooltip(if pause_scheduled {
+                                "Cancel pausing after the current file"
+                            } else {
+                                "Pause queue after the current file finishes"
+                            })),
                         )
-                        .child(
-                            div()
-                                .id("btn-cancel-file")
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .h(px(CTRL_BAR_HEIGHT))
-                                .px(px(10.0))
-                                .rounded(px(CTRL_BAR_RADIUS))
-                                .bg(Palette::danger_soft())
-                                .border_1()
-                                .border_color(Palette::danger())
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(Palette::danger())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Err(err) = this.backend.cancel_current_file() {
-                                        this.set_error(err);
-                                    }
-                                    this.reload_meta_only(cx);
-                                }))
-                                .child(lucide_icon(IconName::X, 12.5, Palette::danger()))
-                                .child("Cancel file"),
-                        )
+                        .child(ui_button_with_icon(
+                            "btn-cancel-file",
+                            IconName::X,
+                            "Cancel file",
+                            ButtonSize::Md,
+                            ButtonVariant::DangerSoft,
+                            cx.listener(|this, _, _, cx| {
+                                if let Err(err) = this.backend.cancel_current_file() {
+                                    this.set_error(err);
+                                }
+                                this.reload_meta_only(cx);
+                            }),
+                        ))
                     })
                     .when(
                         active_mode == TabType::Encode

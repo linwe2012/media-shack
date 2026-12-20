@@ -46,6 +46,17 @@ pub fn seg_track_bar() -> Div {
         .border_color(Palette::border())
 }
 
+/// Borderless / transparent segmented container (no recessed track background or outer border).
+/// Use for lightweight inline switches and pill-chip mode rails.
+pub fn seg_bare_bar() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .min_h(px(CTRL_BAR_HEIGHT))
+        .gap(px(4.0))
+}
+
 /// Unified multi-row segmented grid track matching the Max Resolution selector:
 /// ONE outer `seg_track` bordered container holding multiple compact rows.
 pub fn seg_track_grid() -> Div {

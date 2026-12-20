@@ -4,13 +4,12 @@ mod intelligence;
 mod updates_tools;
 
 use super::MediaShackApp;
-use crate::ui::components::{lucide_icon, ui_button, ButtonSize, ButtonVariant};
+use crate::ui::components::{lucide_icon, ui_button, ui_search_box, ButtonSize, ButtonVariant};
 use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
-use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -576,78 +575,23 @@ impl Render for SettingsView {
                             .gap(px(8.0))
                             // Compact Search settings… input
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .w(px(230.0))
-                                    .h(px(30.0))
-                                    .px(px(8.0))
-                                    .rounded(px(8.0))
-                                    .bg(Palette::canvas())
-                                    .border_1()
-                                    .border_color(if has_query {
-                                        Palette::accent_border()
-                                    } else {
-                                        Palette::border()
-                                    })
-                                    .child(lucide_icon(IconName::Search, 12.0, Palette::muted()))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(
-                                                Input::new(&self.search_input)
-                                                    .with_size(ComponentSize::XSmall)
-                                                    .appearance(false)
-                                                    .w_full()
-                                                    .py_0()
-                                                    .bg(rgba(0x00000000))
-                                                    .border_0(),
-                                            ),
-                                    )
-                                    .when(!has_query, |d| {
-                                        d.child(
-                                            div()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(Palette::surface_elevated())
-                                                .border_1()
-                                                .border_color(Palette::border())
-                                                .text_size(px(10.0))
-                                                .text_color(Palette::muted())
-                                                .child("/"),
-                                        )
-                                    })
-                                    .when(has_query, |d| {
-                                        d.child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(Palette::muted())
-                                                .child(format!("{visible_count}/{total_count}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("st-search-clear")
-                                                .p(px(2.0))
-                                                .rounded(px(4.0))
-                                                .hover(|s| s.bg(Palette::hover_bg()))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.search_query.clear();
-                                                    this.pinned_section = None;
-                                                    this.search_input.update(cx, |s, cx| {
-                                                        s.set_value("", window, cx);
-                                                    });
-                                                    cx.notify();
-                                                }))
-                                                .child(lucide_icon(
-                                                    IconName::X,
-                                                    11.0,
-                                                    Palette::muted(),
-                                                )),
-                                        )
+                                ui_search_box(
+                                    "st-search-clear",
+                                    &self.search_input,
+                                    ButtonSize::Md,
+                                    has_query,
+                                    Some("/"),
+                                    Some(format!("{visible_count}/{total_count}")),
+                                    cx.listener(|this, _, window, cx| {
+                                        this.search_query.clear();
+                                        this.pinned_section = None;
+                                        this.search_input.update(cx, |s, cx| {
+                                            s.set_value("", window, cx);
+                                        });
+                                        cx.notify();
                                     }),
+                                )
+                                .w(px(230.0)),
                             )
                             // ← Back button
                             .child(ui_button(

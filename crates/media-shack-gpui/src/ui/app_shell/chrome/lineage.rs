@@ -549,45 +549,20 @@ impl MediaShackApp {
                                         }),
                                     ))
                                     .when(sources.len() > 1, |el| {
-                                        el.child(
-                                            div()
-                                                .id("btn-pop-rescan-all")
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap(px(5.0))
-                                                .h(px(30.0))
-                                                .px(px(10.0))
-                                                .rounded(px(8.0))
-                                                .bg(Palette::surface())
-                                                .border_1()
-                                                .border_color(Palette::border())
-                                                .hover(|s| s.bg(Palette::hover_bg()))
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(Palette::text())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if this.is_rescanning {
-                                                        this.cancel_delta_rescan(cx);
-                                                    } else {
-                                                        this.start_delta_rescan(qid_rescan_all.clone(), None, cx);
-                                                    }
-                                                }))
-                                                .child(lucide_icon(
-                                                    if is_rescanning {
-                                                        IconName::X
-                                                    } else {
-                                                        IconName::RotateCcw
-                                                    },
-                                                    13.0,
-                                                    Palette::muted(),
-                                                ))
-                                                .child(if is_rescanning {
-                                                    "Stop rescan"
+                                        el.child(ui_button_with_icon(
+                                            "btn-pop-rescan-all",
+                                            if is_rescanning { IconName::X } else { IconName::RotateCcw },
+                                            if is_rescanning { "Stop rescan" } else { "Rescan All" },
+                                            ButtonSize::Md,
+                                            if is_rescanning { ButtonVariant::AccentSoft } else { ButtonVariant::Secondary },
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this.is_rescanning {
+                                                    this.cancel_delta_rescan(cx);
                                                 } else {
-                                                    "Rescan All"
-                                                }),
-                                        )
+                                                    this.start_delta_rescan(qid_rescan_all.clone(), None, cx);
+                                                }
+                                            }),
+                                        ))
                                     }),
                             ),
                     )
@@ -669,44 +644,24 @@ impl MediaShackApp {
                                                 )),
                                             )
                                             .when(!is_virtual, |b| {
-                                                b.child(
-                                                    div()
-                                                        .id(SharedString::from(format!(
-                                                            "pop-lineage-rescan-{idx}"
-                                                        )))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .h(px(22.0))
-                                                        .px(px(7.0))
-                                                        .rounded(px(5.0))
-                                                        .hover(|s| s.bg(Palette::hover_bg()))
-                                                        .bg(Palette::surface_elevated())
-                                                        .border_1()
-                                                        .border_color(Palette::border())
-                                                        .text_color(Palette::text())
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if this.is_rescanning {
-                                                                this.cancel_delta_rescan(cx);
-                                                            } else {
-                                                                this.start_delta_rescan(
-                                                                    qid_row.clone(),
-                                                                    Some(src_path.clone()),
-                                                                    cx,
-                                                                );
-                                                            }
-                                                        }))
-                                                        .child(lucide_icon(
-                                                            if is_rescanning { IconName::X } else { IconName::RotateCcw },
-                                                            11.0,
-                                                            if is_rescanning {
-                                                                Palette::accent_text()
-                                                            } else {
-                                                                Palette::muted()
-                                                            },
-                                                        ))
-                                                        .child(if is_rescanning { "Stop" } else { "Rescan" }),
-                                                )
+                                                b.child(ui_button_with_icon(
+                                                    SharedString::from(format!("pop-lineage-rescan-{idx}")),
+                                                    if is_rescanning { IconName::X } else { IconName::RotateCcw },
+                                                    if is_rescanning { "Stop" } else { "Rescan" },
+                                                    ButtonSize::Sm,
+                                                    if is_rescanning { ButtonVariant::AccentSoft } else { ButtonVariant::Secondary },
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if this.is_rescanning {
+                                                            this.cancel_delta_rescan(cx);
+                                                        } else {
+                                                            this.start_delta_rescan(
+                                                                qid_row.clone(),
+                                                                Some(src_path.clone()),
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }),
+                                                ))
                                             })
                                             .child({
                                                 let is_armed = self.is_remove_source_armed(&src_path_rm);

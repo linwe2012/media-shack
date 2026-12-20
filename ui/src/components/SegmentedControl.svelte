@@ -21,6 +21,7 @@
     onchange: (value: T, button: HTMLButtonElement) => void;
     size?: 'md' | 'sm';
     variant?: 'switcher' | 'grid';
+    bare?: boolean;
     columns?: 2 | 3 | 4 | 5 | 6;
     role?: 'group' | 'tablist';
     id?: string;
@@ -36,6 +37,7 @@
     onchange,
     size = 'md',
     variant = 'switcher',
+    bare = false,
     columns,
     role = 'group',
     id,
@@ -48,7 +50,7 @@
   let containerClass = $derived(
     variant === 'grid'
       ? `${columns ? `seg-grid-${columns}` : ''} ${className}`.trim()
-      : `mode-switcher ${size === 'sm' ? 'mode-switcher-sm' : ''} ${className}`.trim()
+      : `mode-switcher ${size === 'sm' ? 'mode-switcher-sm' : ''} ${bare ? 'mode-switcher-bare' : ''} ${className}`.trim()
   );
 
   let isTabList = $derived(role === 'tablist');

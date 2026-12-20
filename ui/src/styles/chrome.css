@@ -469,32 +469,8 @@ body {
 .ms-progress-fill.tone-warn { background: var(--warn); }
 .ms-progress-fill.tone-err { background: var(--err); }
 
-.btn {
-  border-radius: 8px;
-  font-weight: 550;
-  transition: background 120ms ease, border-color 120ms ease, transform 80ms ease, box-shadow 120ms ease;
-}
-
-.btn-primary {
-  background: var(--accent-solid);
-  color: var(--accent-solid-text);
-  border-color: transparent;
-}
-
-.btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-}
-
-.btn-secondary {
-  background: var(--surface-2);
-  border-color: var(--border);
-  color: var(--text);
-}
-
-.btn-secondary:hover:not(:disabled) {
-  background: var(--surface-3);
-  border-color: var(--border-strong);
-}
+/* Base .btn, .btn-primary, .btn-secondary, .btn-ghost, .btn-sm/.btn-md/.btn-lg
+   are defined centrally in design-system.css (no feature-file overrides). */
 
 .config-strip {
   background: var(--surface-2);

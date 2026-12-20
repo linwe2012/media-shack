@@ -5,6 +5,7 @@
   import ReviewPages from './components/ReviewPages.svelte';
   import SwitchRow from './components/SwitchRow.svelte';
   import SegmentedControl from './components/SegmentedControl.svelte';
+  import Slider from './components/Slider.svelte';
   import ProgressBar from './components/ProgressBar.svelte';
   import DropdownMenu from './components/DropdownMenu.svelte';
   import { emitAppEvent as emit } from './chrome/events';
@@ -739,40 +740,30 @@
 
       {#if settingsView.windowMaterial !== 'opaque'}
         <div class="settings-sliders-grid">
-          <label class="field-block settings-slider-field">
-            <div class="setup-row-between">
-              <span class="field-label">Title Bar Transparency</span>
-              <span class="mono muted" style="font-size:11px;">{settingsView.titlebarTransparency}%</span>
-            </div>
-            <input
-              type="range"
-              min="0"
-              max="100"
-              step="1"
-              class="crf-range-full"
-              style={`--range-pct:${settingsView.titlebarTransparency}%`}
-              value={settingsView.titlebarTransparency}
-              aria-label="Title bar transparency percentage"
-              oninput={(event) => emit('ms-settings-transparency', { titlebarTransparency: Number(event.currentTarget.value) })}
-            />
-          </label>
-          <label class="field-block settings-slider-field">
-            <div class="setup-row-between">
-              <span class="field-label">Background Transparency</span>
-              <span class="mono muted" style="font-size:11px;">{settingsView.bgTransparency}%</span>
-            </div>
-            <input
-              type="range"
-              min="0"
-              max="100"
-              step="1"
-              class="crf-range-full"
-              style={`--range-pct:${settingsView.bgTransparency}%`}
-              value={settingsView.bgTransparency}
-              aria-label="Background transparency percentage"
-              oninput={(event) => emit('ms-settings-transparency', { bgTransparency: Number(event.currentTarget.value) })}
-            />
-          </label>
+          <Slider
+            className="settings-slider-field"
+            label="Title Bar Transparency"
+            valueDisplay={`${settingsView.titlebarTransparency}%`}
+            ariaLabel="Title bar transparency percentage"
+            min={0}
+            max={100}
+            step={1}
+            value={settingsView.titlebarTransparency}
+            presets={[{ label: '40%', value: 40 }, { label: '60%', value: 60 }, { label: '80%', value: 80 }, { label: '100%', value: 100 }]}
+            oninput={(val) => emit('ms-settings-transparency', { titlebarTransparency: val })}
+          />
+          <Slider
+            className="settings-slider-field"
+            label="Background Transparency"
+            valueDisplay={`${settingsView.bgTransparency}%`}
+            ariaLabel="Background transparency percentage"
+            min={0}
+            max={100}
+            step={1}
+            value={settingsView.bgTransparency}
+            presets={[{ label: '40%', value: 40 }, { label: '60%', value: 60 }, { label: '80%', value: 80 }, { label: '100%', value: 100 }]}
+            oninput={(val) => emit('ms-settings-transparency', { bgTransparency: val })}
+          />
           {#if settingsView.titlebarTransparency !== 65 || settingsView.bgTransparency !== 25}
             <button
               type="button"

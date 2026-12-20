@@ -444,48 +444,24 @@ pub fn empty_media_actions(
         .items_center()
         .gap(px(10.0))
         .pt(px(4.0))
-        .child(
-            div()
-                .id(folder_id)
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .h(px(CTRL_H_LG))
-                .px(px(14.0))
-                .rounded(px(CTRL_RADIUS_MD))
-                .bg(Palette::accent())
-                .hover(|s| s.bg(Palette::accent_hover()))
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(Palette::accent_fg())
-                .on_click(on_add_folder)
-                .child(lucide_icon(
-                    IconName::FolderOpen,
-                    13.5,
-                    Palette::accent_fg(),
-                ))
-                .child("Browse Folder…"),
-        )
-        .child(
-            div()
-                .id(files_id)
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .h(px(CTRL_H_LG))
-                .px(px(14.0))
-                .rounded(px(CTRL_RADIUS_MD))
-                .bg(Palette::surface_elevated())
-                .border_1()
-                .border_color(Palette::border_strong())
-                .hover(|s| s.bg(Palette::surface_elevated_hover()))
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(Palette::text())
-                .on_click(on_add_files)
-                .child(lucide_icon(IconName::Plus, 13.5, Palette::text()))
-                .child("Add Files…"),
-        )
+        .child(ui_button_with_icon(
+            folder_id,
+            Some(IconName::FolderOpen),
+            "Browse Folder…",
+            ButtonSize::Lg,
+            ButtonVariant::Primary,
+            None,
+            on_add_folder,
+        ))
+        .child(ui_button_with_icon(
+            files_id,
+            Some(IconName::Plus),
+            "Add Files…",
+            ButtonSize::Lg,
+            ButtonVariant::Secondary,
+            None,
+            on_add_files,
+        ))
 }
 
 /// Inline contextual help; the question mark is not part of the setting's hit target.

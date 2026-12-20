@@ -4,13 +4,12 @@ use crate::mpv_player::MpvPlayer;
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{
     lucide_icon, modal_btn, render_toggle_pill, seg_option, seg_option_base, seg_track_bar,
-    settings_status_pill, toggles::switch_row, ui_button, ButtonSize, ButtonVariant,
-    SettingsPillTone, CTRL_H_MD, CTRL_RADIUS_MD, CTRL_RADIUS_SM,
+    settings_status_pill, slider_with_presets, toggles::switch_row, ui_button, ui_input_box,
+    ButtonSize, ButtonVariant, SettingsPillTone, SliderPreset, CTRL_H_MD, CTRL_RADIUS_MD,
+    CTRL_RADIUS_SM,
 };
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::Input;
-use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -413,25 +412,13 @@ impl SettingsView {
                                                                 .child("Custom Accent Color"),
                                                         )
                                                         .child(
-                                                            div()
-                                                                .w(px(104.0))
-                                                                .h(px(26.0))
-                                                                .px(px(7.0))
-                                                                .rounded(px(6.0))
-                                                                .bg(Palette::surface())
-                                                                .border_1()
-                                                                .border_color(Palette::border())
-                                                                .flex()
-                                                                .items_center()
-                                                                .child(
-                                                                    Input::new(&self.custom_accent_input)
-                                                                        .with_size(ComponentSize::XSmall)
-                                                                        .appearance(false)
-                                                                        .w_full()
-                                                                        .py_0()
-                                                                        .bg(rgba(0x00000000))
-                                                                        .border_0(),
-                                                                ),
+                                                            ui_input_box(
+                                                                &self.custom_accent_input,
+                                                                ButtonSize::Sm,
+                                                                false,
+                                                            )
+                                                            .w(px(104.0))
+                                                            .bg(Palette::surface()),
                                                         ),
                                                 )
                                                 .child(ui_button(
@@ -658,40 +645,78 @@ impl SettingsView {
                                         .flex()
                                         .items_end()
                                         .gap(px(14.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .flex_1()
-                                                .gap(px(5.0))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .text_xs()
-                                                        .child(div().text_color(Palette::muted()).child("Title Bar Transparency"))
-                                                        .child(div().text_color(Palette::text()).child(format!("{}%", s.titlebar_alpha))),
-                                                )
-                                                .child(div().w_full().py(px(2.0)).child(titlebar_alpha_slider.clone())),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .flex_1()
-                                                .gap(px(5.0))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .text_xs()
-                                                        .child(div().text_color(Palette::muted()).child("Background Transparency"))
-                                                        .child(div().text_color(Palette::text()).child(format!("{}%", s.bg_alpha))),
-                                                )
-                                                .child(div().w_full().py(px(2.0)).child(bg_alpha_slider.clone())),
-                                        )
+                                        .child({
+                                            const ALPHA_PRESETS: &[SliderPreset] = &[
+                                                SliderPreset { label: "40%", value: 40.0 },
+                                                SliderPreset { label: "60%", value: 60.0 },
+                                                SliderPreset { label: "80%", value: 80.0 },
+                                                SliderPreset { label: "100%", value: 100.0 },
+                                            ];
+                                            let app_weak = self.app.clone();
+                                            let view_weak = cx.weak_entity();
+                                            slider_with_presets(
+                                                "st-tb-alpha",
+                                                "Title Bar Transparency",
+                                                format!("{}%", s.titlebar_alpha),
+                                                s.titlebar_alpha as f32,
+                                                titlebar_alpha_slider.clone(),
+                                                ALPHA_PRESETS,
+                                                move |val, window, cx| {
+                                                    let pct = val.round().clamp(0.0, 100.0) as u8;
+                                                    let _ = app_weak.update(cx, |this, app_cx| {
+                                                        this.settings.ui_settings.titlebar_alpha = pct;
+                                                        this.settings.titlebar_alpha_slider.update(app_cx, |st, st_cx| {
+                                                            st.set_value(pct as f32, st_cx);
+                                                        });
+                                                        Palette::set_window_material(
+                                                            &this.settings.ui_settings.window_material,
+                                                            pct,
+                                                            this.settings.ui_settings.bg_alpha,
+                                                        );
+                                                        Palette::apply_window_appearance(window, app_cx);
+                                                        this.persist_settings();
+                                                        app_cx.notify();
+                                                    });
+                                                    let _ = view_weak.update(cx, |_, vcx| vcx.notify());
+                                                },
+                                            )
+                                        })
+                                        .child({
+                                            const ALPHA_PRESETS: &[SliderPreset] = &[
+                                                SliderPreset { label: "40%", value: 40.0 },
+                                                SliderPreset { label: "60%", value: 60.0 },
+                                                SliderPreset { label: "80%", value: 80.0 },
+                                                SliderPreset { label: "100%", value: 100.0 },
+                                            ];
+                                            let app_weak = self.app.clone();
+                                            let view_weak = cx.weak_entity();
+                                            slider_with_presets(
+                                                "st-bg-alpha",
+                                                "Background Transparency",
+                                                format!("{}%", s.bg_alpha),
+                                                s.bg_alpha as f32,
+                                                bg_alpha_slider.clone(),
+                                                ALPHA_PRESETS,
+                                                move |val, window, cx| {
+                                                    let pct = val.round().clamp(0.0, 100.0) as u8;
+                                                    let _ = app_weak.update(cx, |this, app_cx| {
+                                                        this.settings.ui_settings.bg_alpha = pct;
+                                                        this.settings.bg_alpha_slider.update(app_cx, |st, st_cx| {
+                                                            st.set_value(pct as f32, st_cx);
+                                                        });
+                                                        Palette::set_window_material(
+                                                            &this.settings.ui_settings.window_material,
+                                                            this.settings.ui_settings.titlebar_alpha,
+                                                            pct,
+                                                        );
+                                                        Palette::apply_window_appearance(window, app_cx);
+                                                        this.persist_settings();
+                                                        app_cx.notify();
+                                                    });
+                                                    let _ = view_weak.update(cx, |_, vcx| vcx.notify());
+                                                },
+                                            )
+                                        })
                                         .child(modal_btn(
                                             "st-alpha-reset",
                                             "Reset",

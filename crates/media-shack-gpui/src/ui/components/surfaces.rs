@@ -174,6 +174,57 @@ pub fn status_badge(label: impl Into<SharedString>, ok: bool) -> Div {
         .child(label.into())
 }
 
+/// Unified semantic badge tone across GPUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeTone {
+    Neutral,
+    Accent,
+    Ok,
+    Warn,
+    Danger,
+}
+
+/// Unified badge size scale (`Sm` compact 10.5px / `Md` 11.5px).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BadgeSize {
+    Sm,
+    Md,
+}
+
+/// Canonical unified badge/pill primitive (`BadgeTone` × `BadgeSize`).
+pub fn ui_badge(label: impl Into<SharedString>, tone: BadgeTone, size: BadgeSize) -> Div {
+    let (bg, border, fg) = match tone {
+        BadgeTone::Neutral => (Palette::seg_track(), Palette::border(), Palette::muted()),
+        BadgeTone::Accent => (
+            Palette::accent_soft(),
+            Palette::accent_border(),
+            Palette::accent_text(),
+        ),
+        BadgeTone::Ok => (Palette::ok_soft(), rgba(0x00000000), Palette::ok()),
+        BadgeTone::Warn => (Palette::warn_soft(), rgba(0x00000000), Palette::warn()),
+        BadgeTone::Danger => (Palette::danger_soft(), rgba(0x00000000), Palette::danger()),
+    };
+    let (pad_x, pad_y, font_sz) = match size {
+        BadgeSize::Sm => (6.0, 1.5, 10.5),
+        BadgeSize::Md => (8.0, 2.5, 11.5),
+    };
+    div()
+        .flex_shrink_0()
+        .min_w_0()
+        .max_w_full()
+        .truncate()
+        .px(px(pad_x))
+        .py(px(pad_y))
+        .rounded_full()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_size(px(font_sz))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(fg)
+        .child(label.into())
+}
+
 /// Shared Settings status pill with consistent padding, radius, and semantic tone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPillTone {
@@ -184,21 +235,13 @@ pub enum SettingsPillTone {
 }
 
 pub fn settings_status_pill(label: impl Into<SharedString>, tone: SettingsPillTone) -> Div {
-    let (bg, fg) = match tone {
-        SettingsPillTone::Ok => (Palette::ok_soft(), Palette::ok()),
-        SettingsPillTone::Accent => (Palette::accent_soft(), Palette::accent_text()),
-        SettingsPillTone::Warn => (Palette::warn_soft(), Palette::warn()),
-        SettingsPillTone::Neutral => (Palette::surface_elevated(), Palette::muted()),
+    let mapped = match tone {
+        SettingsPillTone::Ok => BadgeTone::Ok,
+        SettingsPillTone::Accent => BadgeTone::Accent,
+        SettingsPillTone::Warn => BadgeTone::Warn,
+        SettingsPillTone::Neutral => BadgeTone::Neutral,
     };
-    div()
-        .flex_shrink_0()
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded_full()
-        .bg(bg)
-        .text_xs()
-        .text_color(fg)
-        .child(label.into())
+    ui_badge(label, mapped, BadgeSize::Md)
 }
 
 /// Sidebar status row with bold label on the left and a `status_badge` on the right.

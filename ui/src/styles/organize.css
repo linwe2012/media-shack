@@ -895,16 +895,7 @@ input[type="radio"] {
   border-color: var(--warn, #f59e0b);
 }
 
-.btn.btn-warn {
-  background: var(--warn, #f59e0b);
-  border-color: var(--warn, #f59e0b);
-  color: #141414;
-  font-weight: 600;
-}
-
-.btn.btn-warn:hover:not(:disabled) {
-  filter: brightness(1.06);
-}
+/* .btn.btn-warn now lives in design-system.css. */
 
 .replace-warn-summary {
   display: flex;

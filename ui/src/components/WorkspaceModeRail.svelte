@@ -44,6 +44,7 @@
 <SegmentedControl
   id={empty ? 'empty-mode-picker' : 'tab-mode-switcher'}
   className="workspace-mode-rail"
+  bare
   role="tablist"
   ariaLabel={empty ? 'Empty workspace mode' : 'Tab action mode'}
   {options}

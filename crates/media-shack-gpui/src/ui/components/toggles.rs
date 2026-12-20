@@ -156,30 +156,67 @@ pub fn toggle_chip(
     on: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
+    filter_chip(id, label, on, false, on_click)
+}
+
+/// Unified multi-select filter / toggle chip (`CTRL_H_SM` = 24px).
+/// Set `pill = true` for rounded-full filter tabs, or `false` for `6px` chips.
+pub fn filter_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    pill: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    let mut d = div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_toggled(active.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .h(px(super::buttons::CTRL_H_SM))
         .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .text_xs()
-        .bg(if on {
-            Palette::accent_soft()
-        } else {
-            Palette::surface()
-        })
         .border_1()
-        .border_color(if on {
+        .border_color(if active {
             Palette::accent_border()
         } else {
             Palette::border()
         })
-        .text_color(if on {
+        .bg(if active {
+            Palette::accent_soft()
+        } else {
+            Palette::surface()
+        })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active {
             Palette::accent_text()
         } else {
             Palette::muted()
         })
+        .when(!active, |el| {
+            el.hover(|s| {
+                s.bg(Palette::hover_bg())
+                    .border_color(Palette::border_strong())
+                    .text_color(Palette::text())
+            })
+        })
         .on_click(on_click)
-        .child(label.into())
+        .child(label);
+    d = if pill {
+        d.rounded_full()
+    } else {
+        d.rounded(px(CTRL_BAR_INNER_RADIUS))
+    };
+    d
 }
 
 /// Shared outer track for stacked multi-select rows inside a sidebar card.

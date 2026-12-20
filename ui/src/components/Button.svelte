@@ -2,12 +2,13 @@
   import type { Snippet } from 'svelte';
 
   export type ButtonSize = 'sm' | 'md' | 'lg';
-  export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'warn' | 'accent-soft';
+  export type ButtonVariant = 'primary' | 'accent' | 'secondary' | 'ghost' | 'danger' | 'warn' | 'accent-soft';
 
   interface Props {
     size?: ButtonSize;
     variant?: ButtonVariant;
     iconOnly?: boolean;
+    pill?: boolean;
     type?: 'button' | 'submit' | 'reset';
     disabled?: boolean;
     active?: boolean;
@@ -25,6 +26,7 @@
     size = 'md',
     variant = 'secondary',
     iconOnly = false,
+    pill = false,
     type = 'button',
     disabled = false,
     active = false,
@@ -44,6 +46,7 @@
       `btn-${size}`,
       `btn-${variant}`,
       iconOnly ? 'btn-icon' : '',
+      pill ? 'btn-pill' : '',
       active ? 'active' : '',
       className,
     ]
