@@ -958,34 +958,6 @@ impl MediaShackApp {
         let _ = waiting_ids;
         cx.notify();
     }
-
-    pub(in crate::ui) fn move_waiting_queue_job(
-        &mut self,
-        source_id: &str,
-        target_id: &str,
-        waiting_ids: &[String],
-        place_before: bool,
-        cx: &mut Context<Self>,
-    ) {
-        self.queue_ui.drag_drop_target = None;
-        let qid = self.active_queue_id();
-        let Some(rows) = self.active_rows() else {
-            return;
-        };
-        let ordered: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-        let Some(next) =
-            reorder_waiting_queue_ids(&ordered, waiting_ids, source_id, target_id, place_before)
-        else {
-            cx.notify();
-            return;
-        };
-        if let Err(e) = self.backend.reorder_jobs(&qid, &next) {
-            self.set_error(e);
-        } else {
-            self.reload_active_queue_data(cx);
-        }
-        cx.notify();
-    }
 }
 
 #[cfg(test)]

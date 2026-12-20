@@ -13,6 +13,7 @@
   import BatchResolveModal from './modals/BatchResolveModal.svelte';
   import SavePresetModal from './modals/SavePresetModal.svelte';
   import JobRecipeModal from './modals/JobRecipeModal.svelte';
+  import Button from '../components/Button.svelte';
   import SegmentedControl from '../components/SegmentedControl.svelte';
   import { chromeState, dismissToast, setToastInteraction } from './chrome.svelte';
 
@@ -209,7 +210,7 @@
         <h2 id="modal-title">{modal.title}</h2>
         <div class="modal-head-actions">
           {#if modal.wide}
-            <button type="button" class="btn btn-ghost btn-sm" title="Toggle larger / fullscreen preview" onclick={() => chromeState.modalExpanded = !chromeState.modalExpanded}>
+            <Button size="sm" variant="ghost" title="Toggle larger / fullscreen preview" onclick={() => chromeState.modalExpanded = !chromeState.modalExpanded}>
               {#if chromeState.modalExpanded}
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
                 <span>Restore</span>
@@ -217,9 +218,9 @@
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
                 <span>Expand</span>
               {/if}
-            </button>
+            </Button>
           {/if}
-          <button type="button" class="btn btn-ghost btn-sm" aria-label="Close dialog" disabled={Boolean(modal.removalProgress)} onclick={modal.close}>×</button>
+          <Button size="sm" variant="ghost" ariaLabel="Close dialog" disabled={Boolean(modal.removalProgress)} onclick={modal.close}>×</Button>
         </div>
       </div>
       {#key modal.sessionId ?? modal}

@@ -191,6 +191,7 @@
   >
     {#each chromeState.tabs as tab (tab.id)}
       <div
+        role="presentation"
         data-tab-qid={tab.id}
         class="tab-item chrome-tab"
         class:active={tab.active}
