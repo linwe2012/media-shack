@@ -270,6 +270,54 @@
     return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
+  let pinnedSectionId: SettingsSectionId | null = null;
+  let pinUnlockTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function getScrollRoot(): HTMLElement | null {
+    return rootAnchorEl?.closest<HTMLElement>('.settings-scroll-body') ?? null;
+  }
+
+  function stickyTopOffset(): number {
+    return (rootAnchorEl?.offsetHeight ?? 46) + 12;
+  }
+
+  function clearSectionPin(): void {
+    pinnedSectionId = null;
+    if (pinUnlockTimer) {
+      clearTimeout(pinUnlockTimer);
+      pinUnlockTimer = null;
+    }
+  }
+
+  function pinSectionDuringScroll(id: SettingsSectionId): void {
+    clearSectionPin();
+    pinnedSectionId = id;
+    pinUnlockTimer = setTimeout(() => {
+      pinnedSectionId = null;
+      pinUnlockTimer = null;
+    }, 750);
+  }
+
+  function syncActiveSectionFromScroll(): void {
+    if (pinnedSectionId !== null) return;
+    const scrollRoot = getScrollRoot();
+    if (!scrollRoot) return;
+    const anchorY = scrollRoot.getBoundingClientRect().top + stickyTopOffset() + 8;
+    let firstVisible: SettingsSectionId | null = null;
+    let current: SettingsSectionId | null = null;
+    for (const sec of baseSections) {
+      if (!isSectionVisible(sec.id)) continue;
+      const el = sectionEls[sec.id];
+      if (!el || el.hidden) continue;
+      if (firstVisible === null) firstVisible = sec.id;
+      if (el.getBoundingClientRect().top <= anchorY) {
+        current = sec.id;
+      }
+    }
+    const next = current ?? firstVisible;
+    if (next) activeSectionId = next;
+  }
+
   async function jumpToSection(id: SettingsSectionId): Promise<void> {
     if (normalizedQuery && !sectionMatches[id]?.matched) {
       searchQuery = '';
@@ -279,10 +327,29 @@
     activeSectionId = id;
     const node = sectionEls[id];
     if (!node) return;
-    node.scrollIntoView({
-      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-      block: 'start',
-    });
+    const scrollRoot = getScrollRoot();
+    const smooth = !prefersReducedMotion();
+    if (scrollRoot) {
+      const targetTop = Math.max(
+        0,
+        scrollRoot.scrollTop +
+          node.getBoundingClientRect().top -
+          scrollRoot.getBoundingClientRect().top -
+          stickyTopOffset(),
+      );
+      if (smooth) pinSectionDuringScroll(id);
+      else clearSectionPin();
+      scrollRoot.scrollTo({
+        top: targetTop,
+        behavior: smooth ? 'smooth' : 'auto',
+      });
+    } else {
+      if (smooth) pinSectionDuringScroll(id);
+      node.scrollIntoView({
+        behavior: smooth ? 'smooth' : 'auto',
+        block: 'start',
+      });
+    }
   }
 
   function onSearchKeydown(event: KeyboardEvent): void {
@@ -328,28 +395,36 @@
     };
     window.addEventListener('keydown', onSettingsShortcut);
 
-    let observer: IntersectionObserver | undefined;
-    const scrollRoot = rootAnchorEl?.closest('.settings-scroll-body') ?? null;
-    if (typeof IntersectionObserver !== 'undefined') {
-      observer = new IntersectionObserver(
-        (entries) => {
-          const visible = entries
-            .filter((e) => e.isIntersecting)
-            .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
-          const topId = visible[0]?.target.getAttribute('data-settings-section') as SettingsSectionId | null;
-          if (topId) activeSectionId = topId;
-        },
-        { root: scrollRoot, rootMargin: '-96px 0px -55% 0px', threshold: 0 },
-      );
-      for (const el of Object.values(sectionEls)) {
-        if (el) observer.observe(el);
-      }
+    const scrollRoot = getScrollRoot();
+    let scrollRaf = 0;
+    const onScroll = () => {
+      if (scrollRaf) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        syncActiveSectionFromScroll();
+      });
+    };
+    const onUserScrollIntent = () => clearSectionPin();
+    if (scrollRoot) {
+      scrollRoot.addEventListener('scroll', onScroll, { passive: true });
+      scrollRoot.addEventListener('wheel', onUserScrollIntent, { passive: true });
+      scrollRoot.addEventListener('touchstart', onUserScrollIntent, { passive: true });
+      scrollRoot.addEventListener('pointerdown', onUserScrollIntent, { passive: true });
+      scrollRoot.addEventListener('keydown', onUserScrollIntent);
     }
 
     return () => {
       document.removeEventListener('click', closeUpdateMenu);
       window.removeEventListener('keydown', onSettingsShortcut);
-      observer?.disconnect();
+      if (scrollRaf) cancelAnimationFrame(scrollRaf);
+      clearSectionPin();
+      if (scrollRoot) {
+        scrollRoot.removeEventListener('scroll', onScroll);
+        scrollRoot.removeEventListener('wheel', onUserScrollIntent);
+        scrollRoot.removeEventListener('touchstart', onUserScrollIntent);
+        scrollRoot.removeEventListener('pointerdown', onUserScrollIntent);
+        scrollRoot.removeEventListener('keydown', onUserScrollIntent);
+      }
     };
   });
 
@@ -1797,7 +1872,7 @@
   }
 
   .settings-section-anchor {
-    scroll-margin-top: 104px;
+    scroll-margin-top: 58px;
   }
 
   .settings-section-anchor[hidden] {
