@@ -1,6 +1,6 @@
 # Task Mode Handoff Guide (`task_mode.md`)
 
-This document is a quick-start operational guide for sandboxed AI task agents working in `/Users/leon/src/math/ffmpeg-queue` (**Media Shack**). Read this alongside [AGENTS.md](./AGENTS.md) and [scripts/DEV_EXECUTOR.md](./scripts/DEV_EXECUTOR.md) before making edits or running commands.
+This document is a quick-start operational guide for sandboxed AI task agents working in `/Users/leon/src/math/ffmpeg-queue` (**Media Shack**). Read this alongside [AGENTS.md](./AGENTS.md) and the standalone [dev-executor README](../dev-executor/README.md) (`linwe2012/dev-executor`) before making edits or running commands.
 
 > **MANDATORY FIRST STEP — PULL AND MERGE BEFORE MAKING ANY CHANGES:**
 > Before editing any files, **always** fetch and pull/merge `origin/main` (via `.dev-executor/requests/<id>.req`: `CMD=git fetch origin` followed by `CMD=git merge --no-edit origin/main` or `CMD=git pull --no-edit origin main`). **NEVER ask the user whether to pull, sync, merge, commit, push, or release — ALWAYS do it automatically** and resolve any merge conflicts before making edits or cutting a release.
@@ -12,6 +12,9 @@ This document is a quick-start operational guide for sandboxed AI task agents wo
 > - **Urgent bug fix (expedited):** add `expedite = true` (cancels active local build & remote CI, runs isolated, pushes immediately).
 >
 > **ALWAYS inspect `.dev-executor/responses/<id>.state` ~2s after submitting a `.toml` release:** if it returns **`done id=<id> exit=75 ci_fix_assigned=1`**, read `.dev-executor/responses/<id>.log` — it contains a **previously failed remote CI run** assigned exclusively to you (45m lease). Check if your changes already fix it; if not, **fix the CI failure even if unrelated** and resubmit a new `.dev-executor/releases/<id>.toml` with `fix_ci = true`. If `.state` shows `running`, `queued ... waiting_for_ci=1`, or `exit=0`, you are done (fire-and-forget). Standalone `npm check`/`build`, `cargo build`/`test`, and `git push` are blocked unless prefixed with `@override`.
+>
+> **PARALLELIZE WITH SUB-AGENTS WHENEVER POSSIBLE:**
+> Whenever a task has independent workstreams (e.g., Tauri UI vs. GPUI vs. `media-shack-core`, multi-file investigations, parallel audits, or multi-part features), **always divide the work and delegate to concurrent sub-agents** so tasks execute in parallel instead of sequentially. Partition each sub-agent into non-overlapping file sets or read-only research scopes, give each a clear self-contained goal, and synthesize/release once they finish.
 >
 > **COMMIT CO-AUTHOR ATTRIBUTION (REQUIRED):** Always set `model = "Gemini <200291788+gemini-code-assist@users.noreply.github.com>"` (or your agent's `Name <email>`) in `.dev-executor/releases/<id>.toml`, and `MODEL=...` in `.dev-executor/requests/<id>.req` when running `git commit`. `dev-executor.sh` forwards `model` / `MODEL=` to `scripts/release.sh` and `git commit` so every commit automatically carries the `Co-authored-by:` trailer.
 
@@ -27,7 +30,7 @@ Media Shack is a single Cargo workspace monorepo (`Cargo.toml` and `rust-toolcha
 | `src-tauri/` | Production Tauri 2 desktop app (`media-shack` + `video-recover` binaries) | Yes |
 | `ui/` | Svelte 5 (Runes mode) + TypeScript + Vite frontend for the Tauri app | Yes |
 | `crates/media-shack-gpui/` | Alpha native GPUI frontend (`media-shack-gpui`), excluded from `default-members` | Yes. GPUI packages ship for Apple Silicon and Windows x64. |
-| `scripts/dev-executor.sh` | Host-side allowlisted command runner & TOML release coordinator for sandboxed agents | N/A |
+| `scripts/dev-executor.sh` | Symlink to standalone host-side runner (`../../dev-executor/dev-executor.sh`, private repo `linwe2012/dev-executor`) | N/A |
 | `scripts/release.sh` | Local build, `/Applications/Media Shack.app` + `Media Shack GPUI.app` install, version bump, commit, tag, and push | N/A |
 
 ### Key Implementation Conventions
@@ -40,9 +43,9 @@ Media Shack is a single Cargo workspace monorepo (`Cargo.toml` and `rust-toolcha
 
 ## 2. Host-Side Dev Executor (`.dev-executor/`)
 
-Sandboxed agents run host commands (`cargo`, `npm`, `git`, `gh`, `dev-app`) and releases via `.dev-executor/` (full allowlists and flags live in [scripts/DEV_EXECUTOR.md](./scripts/DEV_EXECUTOR.md)):
+Sandboxed agents run host commands (`cargo`, `npm`, `git`, `gh`, `dev-app`, and project scripts under `scripts/`) and releases via `.dev-executor/` (full allowlists, `.dev-executor.toml` config, `-A/--allow-all`, and flags live in [../dev-executor/README.md](../dev-executor/README.md)):
 
-1. **Check liveness**: Verify `.dev-executor/heartbeat` is within ~10s (otherwise ask the user to run `./scripts/dev-executor.sh -a`).
+1. **Check liveness**: Verify `.dev-executor/heartbeat` is within ~10s (otherwise ask the user to run `./scripts/dev-executor.sh -a`, or `-aA` to allow all commands).
 2. **Pick one of the four queues**:
    - **`.dev-executor/releases/<id>.toml`** — dedicated **TOML release queue** (CI-gated, auto-compacting, supports `fix_ci = true` / `expedite = true` preemption). Always use this for releases; `CMD=release` in `requests/` is rejected.
    - **`.dev-executor/readonly/<id>.req`** — concurrent read-only checks (`gh run list/view`, `git status/log/diff`, `df/du/ls`), runs in parallel with builds/releases.

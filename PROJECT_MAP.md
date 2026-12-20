@@ -12,7 +12,7 @@ Single Cargo workspace (`Cargo.toml`) with **one shared Rust core** and **two de
 | `src-tauri/` | Production Tauri 2 app (`media-shack`) + standalone CLI (`video-recover`) wrapping `media-shack-core` | `src/lib.rs`, `src/main.rs`, `src/bin/video_recover.rs` |
 | `ui/src/` | Svelte 5 (Runes) + TypeScript + Vite frontend for Tauri | `src/main.ts`, `src/App.svelte`, `src/app.ts` |
 | `crates/media-shack-gpui/` | Native Rust GPUI frontend (`media-shack-gpui`) with `libmpv` inline playback | `src/main.rs`, `src/backend.rs`, `src/ui/app_shell/mod.rs` |
-| `scripts/` | Build, release (`release.sh`), host runner (`dev-executor.sh`), UI parity check (`check-ui-parity.py`), libmpv bundler | `scripts/` |
+| `scripts/` | Build, release (`release.sh`), host runner symlink (`dev-executor.sh` → `../../dev-executor/dev-executor.sh`), UI parity check (`check-ui-parity.py`), libmpv bundler | `scripts/` |
 
 ---
 
