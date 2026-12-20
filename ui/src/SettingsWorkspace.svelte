@@ -690,18 +690,20 @@
     </div>
   </div>
 
-  <div class="inline-row" style="flex-wrap:wrap;gap:12px;align-items:center;">
+  <div class="field-block settings-field">
     <span class="field-label">Interface Font</span>
-    <SegmentedControl
-      className="settings-seg"
-      ariaLabel="Interface Font"
-      options={interfaceFonts}
-      value={settingsView.interfaceFont}
-      onchange={(font) => emit('ms-settings-interface-font', { font })}
-    />
-    {#if interfaceFonts.length > 2}
-      <span class="muted">Missing fonts use Inter.</span>
-    {/if}
+    <div class="inline-row" style="flex-wrap:wrap;gap:12px;align-items:center;">
+      <SegmentedControl
+        className="settings-seg"
+        ariaLabel="Interface Font"
+        options={interfaceFonts}
+        value={settingsView.interfaceFont}
+        onchange={(font) => emit('ms-settings-interface-font', { font })}
+      />
+      {#if interfaceFonts.length > 2}
+        <span class="muted">Missing fonts use Inter.</span>
+      {/if}
+    </div>
   </div>
 
   {#if settingsView.supportsBlur || settingsView.supportsLiquidGlass || settingsView.supportsMica}
