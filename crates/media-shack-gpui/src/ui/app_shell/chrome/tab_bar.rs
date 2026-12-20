@@ -14,6 +14,87 @@ use super::super::navigation_render_tests::TitlebarProbe;
 
 const ADD_TAB_SIZE: f32 = 32.0;
 
+#[derive(Clone)]
+struct TabDrag {
+    tab_id: String,
+    label: String,
+    tab_type: TabType,
+}
+
+struct TabDragPreview {
+    label: String,
+    tab_type: TabType,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .rounded(px(8.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .bg(Palette::surface_elevated())
+            .border_1()
+            .border_color(Palette::accent())
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(Palette::text())
+            .shadow_md()
+            .child(lucide_icon(
+                mode_icon_name(self.tab_type),
+                13.0,
+                Palette::accent_text(),
+            ))
+            .child(self.label.clone())
+    }
+}
+
+impl TabDrag {
+    fn preview(
+        drag: &Self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Entity<TabDragPreview> {
+        cx.new(|_| TabDragPreview {
+            label: drag.label.clone(),
+            tab_type: drag.tab_type,
+        })
+    }
+}
+
+fn reorder_tab_ids(
+    ordered: &[String],
+    source_id: &str,
+    target_id: &str,
+    place_before: bool,
+) -> Option<Vec<String>> {
+    if source_id == target_id || ordered.len() < 2 {
+        return None;
+    }
+    if !ordered.iter().any(|id| id == source_id) || !ordered.iter().any(|id| id == target_id) {
+        return None;
+    }
+    let mut next: Vec<String> = ordered
+        .iter()
+        .filter(|id| id.as_str() != source_id)
+        .cloned()
+        .collect();
+    let target_idx = next.iter().position(|id| id == target_id)?;
+    let insert_idx = if place_before {
+        target_idx
+    } else {
+        target_idx + 1
+    };
+    next.insert(insert_idx, source_id.to_string());
+    if next.as_slice() == ordered {
+        return None;
+    }
+    Some(next)
+}
+
 fn handle_macos_titlebar_mouse_down(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
     cx.stop_propagation();
     if event.click_count >= 2 {
@@ -47,6 +128,97 @@ fn titlebar_drag_space(id: &'static str, macos: bool) -> Stateful<Div> {
 }
 
 impl MediaShackApp {
+    fn current_tab_order(&self) -> Vec<String> {
+        self.meta
+            .as_ref()
+            .map(|s| s.queues.iter().map(|q| q.id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn clear_tab_drag_state(&mut self, cx: &mut Context<Self>) {
+        if self.dragging_tab_id.is_some() || self.tab_drag_drop_target.is_some() {
+            self.dragging_tab_id = None;
+            self.tab_drag_drop_target = None;
+            cx.notify();
+        }
+    }
+
+    fn update_tab_drag_target(
+        &mut self,
+        drag_tab_id: &str,
+        target_tab_id: &str,
+        inside: bool,
+        place_before: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if self.dragging_tab_id.as_deref() != Some(drag_tab_id) {
+            self.dragging_tab_id = Some(drag_tab_id.to_string());
+            changed = true;
+        }
+        if inside && drag_tab_id != target_tab_id {
+            let ordered = self.current_tab_order();
+            let next = reorder_tab_ids(&ordered, drag_tab_id, target_tab_id, place_before)
+                .map(|_| (target_tab_id.to_string(), place_before));
+            if next.is_some() {
+                if self.tab_drag_drop_target != next {
+                    self.tab_drag_drop_target = next;
+                    changed = true;
+                }
+            } else if self
+                .tab_drag_drop_target
+                .as_ref()
+                .is_some_and(|(id, _)| id == target_tab_id)
+            {
+                self.tab_drag_drop_target = None;
+                changed = true;
+            }
+        } else if self
+            .tab_drag_drop_target
+            .as_ref()
+            .is_some_and(|(id, _)| id == target_tab_id)
+        {
+            self.tab_drag_drop_target = None;
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn drop_tab_drag_target(
+        &mut self,
+        drag_tab_id: &str,
+        target_tab_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let ordered = self.current_tab_order();
+        let cached_side = self
+            .tab_drag_drop_target
+            .as_ref()
+            .filter(|(id, _)| id == target_tab_id)
+            .map(|(_, before)| *before);
+        self.dragging_tab_id = None;
+        self.tab_drag_drop_target = None;
+        if drag_tab_id == target_tab_id {
+            cx.notify();
+            return;
+        }
+        let place_before = cached_side.unwrap_or_else(|| {
+            let src = ordered.iter().position(|id| id == drag_tab_id);
+            let dst = ordered.iter().position(|id| id == target_tab_id);
+            matches!((src, dst), (Some(s), Some(d)) if s > d)
+        });
+        if let Some(next) = reorder_tab_ids(&ordered, drag_tab_id, target_tab_id, place_before) {
+            if let Err(err) = self.backend.reorder_queue_tabs(&next) {
+                self.set_error(err);
+            } else {
+                self.reload_meta_only(cx);
+            }
+        }
+        cx.notify();
+    }
+
     pub(in crate::ui) fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let macos = cfg!(target_os = "macos");
         #[cfg(all(test, feature = "queue-benchmark", debug_assertions))]
@@ -63,6 +235,17 @@ impl MediaShackApp {
             .map(|s| s.tab_job_summaries.clone())
             .unwrap_or_default();
         let tab_count = queues.len();
+        let has_active_drag = cx.has_active_drag();
+        let dragging_tab_id = if has_active_drag {
+            self.dragging_tab_id.clone()
+        } else {
+            None
+        };
+        let tab_drag_drop_target = if has_active_drag {
+            self.tab_drag_drop_target.clone()
+        } else {
+            None
+        };
         let max_scroll_x = f32::from(self.tab_strip_scroll_handle.max_offset().x).abs();
         let cur_scroll_x = f32::from(self.tab_strip_scroll_handle.offset().x);
         let tabs_overflowing = max_scroll_x > 1.0;
@@ -72,6 +255,9 @@ impl MediaShackApp {
         div()
             .id("titlebar-tab-strip")
             .debug_selector(|| "titlebar-tab-strip".to_owned())
+            .on_drop(cx.listener(|this, _: &TabDrag, _, cx| {
+                this.clear_tab_drag_state(cx);
+            }))
             .flex()
             .flex_shrink_0()
             .items_end()
@@ -114,7 +300,7 @@ impl MediaShackApp {
                                 .rounded(px(6.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .when(can_scroll_left, |btn| {
-                                    btn.cursor_pointer()
+                                    btn.cursor_default()
                                         .hover(|s| s.bg(Palette::surface_elevated()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.scroll_tab_strip(1.0, cx);
@@ -160,6 +346,19 @@ impl MediaShackApp {
                                     summaries.get(&tab.id).map(|s| s.total_count).unwrap_or(0);
                                 let qid_select = tab.id.clone();
                                 let qid_close = tab.id.clone();
+                                let qid_drag_move = tab.id.clone();
+                                let qid_drag_drop = tab.id.clone();
+                                let tab_drag_payload = TabDrag {
+                                    tab_id: tab.id.clone(),
+                                    label: tab.name.clone(),
+                                    tab_type: tab.tab_type,
+                                };
+                                let is_dragging_this =
+                                    dragging_tab_id.as_deref() == Some(tab.id.as_str());
+                                let drop_indicator = tab_drag_drop_target
+                                    .as_ref()
+                                    .filter(|(id, _)| id == &tab.id)
+                                    .map(|(_, before)| *before);
                                 let tab_name = tab.name.clone();
                                 let mode_icon = mode_icon_name(tab.tab_type);
                                 let summary = summaries.get(&tab.id);
@@ -226,12 +425,46 @@ impl MediaShackApp {
                                     .child(
                                         div()
                                             .id(SharedString::from(format!("tab-{}", tab.id)))
+                                            .relative()
                                             .when(tab.tab_type == TabType::Edit, |el| {
                                                 let dest=tab.id.clone();
                                                 el.on_drop(cx.listener(move |app,drag:&WorkspaceDrag,window,cx| {
                                                     app.accept_workspace_drag(drag,Some(&dest),false,window,cx);
                                                 }))
                                             })
+                                            .when(tab_count > 1, |el| {
+                                                el.on_drag(tab_drag_payload, TabDrag::preview)
+                                                    .on_drag_move(cx.listener(
+                                                        move |this,
+                                                              ev: &DragMoveEvent<TabDrag>,
+                                                              _,
+                                                              cx| {
+                                                            let drag_id =
+                                                                ev.drag(cx).tab_id.clone();
+                                                            let mid_x = ev.bounds.origin.x
+                                                                + ev.bounds.size.width * 0.5;
+                                                            this.update_tab_drag_target(
+                                                                &drag_id,
+                                                                &qid_drag_move,
+                                                                ev.bounds
+                                                                    .contains(&ev.event.position),
+                                                                ev.event.position.x < mid_x,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .on_drop(cx.listener(
+                                                        move |this, drag: &TabDrag, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.drop_tab_drag_target(
+                                                                &drag.tab_id,
+                                                                &qid_drag_drop,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                            })
+                                            .when(is_dragging_this, |el| el.opacity(0.45))
                                 .debug_selector(|| format!("tab-{}", tab.id))
                                             .flex()
                                             .flex_shrink_0()
@@ -241,7 +474,31 @@ impl MediaShackApp {
                                             .px(px(12.0))
                                             .rounded_t(px(10.0))
                                             .whitespace_nowrap()
-                                            .cursor_pointer()
+                                            .cursor_default()
+                                            .when(drop_indicator == Some(true), |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(6.0))
+                                                        .bottom(px(6.0))
+                                                        .left(px(0.0))
+                                                        .w(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(Palette::accent()),
+                                                )
+                                            })
+                                            .when(drop_indicator == Some(false), |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(6.0))
+                                                        .bottom(px(6.0))
+                                                        .right(px(0.0))
+                                                        .w(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(Palette::accent()),
+                                                )
+                                            })
                                             .bg(if is_active {
                                                 Palette::active_tab_bg()
                                             } else {
@@ -335,7 +592,7 @@ impl MediaShackApp {
                                                         .w(px(16.0))
                                                         .h(px(16.0))
                                                         .rounded(px(4.0))
-                                                        .cursor_pointer()
+                                                        .cursor_default()
                                                         .hover(|s| {
                                                             s.bg(Palette::surface_elevated())
                                                         })
@@ -405,7 +662,7 @@ impl MediaShackApp {
                                             .px(px(12.0))
                                             .rounded_t(px(10.0))
                                             .whitespace_nowrap()
-                                            .cursor_pointer()
+                                            .cursor_default()
                                             .bg(if is_active {
                                                 Palette::active_tab_bg()
                                             } else {
@@ -462,6 +719,7 @@ impl MediaShackApp {
                                                     .w(px(16.0))
                                                     .h(px(16.0))
                                                     .rounded(px(4.0))
+                                                    .cursor_default()
                                                     .hover(|s| s.bg(Palette::surface_elevated()))
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation()
@@ -497,7 +755,7 @@ impl MediaShackApp {
                                 .rounded(px(6.0))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .when(can_scroll_right, |btn| {
-                                    btn.cursor_pointer()
+                                    btn.cursor_default()
                                         .hover(|s| s.bg(Palette::surface_elevated()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.scroll_tab_strip(-1.0, cx);
@@ -528,7 +786,7 @@ impl MediaShackApp {
                             .items_center()
                             .justify_center()
                             .rounded_full()
-                            .cursor_pointer()
+                            .cursor_default()
                             .hover(|s| s.bg(Palette::tab_hover()))
                             .tooltip(shell_tooltip("New independent resource tab"))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -577,7 +835,7 @@ impl MediaShackApp {
                                 .w(px(26.0))
                                 .h(px(26.0))
                                 .rounded(px(7.0))
-                                .cursor_pointer()
+                                .cursor_default()
                                 .bg(if self.settings.settings_open {
                                     Palette::seg_active()
                                 } else {
@@ -612,4 +870,39 @@ impl MediaShackApp {
             })
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder_tab_ids;
+
+    fn ids(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn reorder_tab_ids_moves_tabs_and_skips_noops() {
+        let ordered = ids(&["a", "b", "c"]);
+        assert_eq!(reorder_tab_ids(&ordered, "a", "b", true), None);
+        assert_eq!(
+            reorder_tab_ids(&ordered, "a", "b", false),
+            Some(ids(&["b", "a", "c"]))
+        );
+        assert_eq!(
+            reorder_tab_ids(&ordered, "a", "c", false),
+            Some(ids(&["b", "c", "a"]))
+        );
+        assert_eq!(reorder_tab_ids(&ordered, "c", "b", false), None);
+        assert_eq!(
+            reorder_tab_ids(&ordered, "c", "b", true),
+            Some(ids(&["a", "c", "b"]))
+        );
+        assert_eq!(
+            reorder_tab_ids(&ordered, "c", "a", true),
+            Some(ids(&["c", "a", "b"]))
+        );
+        assert_eq!(reorder_tab_ids(&ordered, "b", "b", true), None);
+        assert_eq!(reorder_tab_ids(&ordered, "missing", "b", true), None);
+        assert_eq!(reorder_tab_ids(&ids(&["a"]), "a", "a", false), None);
+    }
 }

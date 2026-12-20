@@ -450,6 +450,12 @@ impl AppService {
         Ok(())
     }
 
+    pub fn reorder_queue_tabs(&self, ordered_queue_ids: &[String]) -> Result<(), String> {
+        self.scheduler.db.reorder_queues(ordered_queue_ids)?;
+        self.scheduler.emit_snapshot_changed();
+        Ok(())
+    }
+
     pub fn delete_queue_tab(&self, queue_id: &str) -> Result<(), String> {
         let edit_workers = self.edit_workers.lock().map_err(|e| e.to_string())?;
         if edit_workers.contains_key(queue_id) {

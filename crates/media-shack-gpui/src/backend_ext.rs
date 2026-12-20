@@ -205,6 +205,10 @@ impl Backend {
         self.service.rename_queue_tab(queue_id, name)
     }
 
+    pub fn reorder_queue_tabs(&self, ordered_queue_ids: &[String]) -> Result<(), String> {
+        self.service.reorder_queue_tabs(ordered_queue_ids)
+    }
+
     pub fn get_ui_filters(&self) -> Result<serde_json::Value, String> {
         self.service.get_ui_filters()
     }

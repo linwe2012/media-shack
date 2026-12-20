@@ -94,8 +94,9 @@ impl Database {
         Ok(())
     }
 
-    /// Insert a tab with its requested mode. On update preserve the canonical
-    /// mode: scheduler/setup writers can arrive with an older queue clone.
+    /// Insert a tab with its requested mode and order. On update preserve the
+    /// canonical mode and order: scheduler/setup writers can arrive with an
+    /// older queue clone.
     pub fn upsert_queue(&self, q: &QueueTab) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         Self::upsert_queue_locked(&conn, q)
@@ -130,7 +131,6 @@ impl Database {
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
-                tab_order = excluded.tab_order,
                 profile_id = excluded.profile_id,
                 profile_name = excluded.profile_name,
                 recipe_json = excluded.recipe_json,
@@ -175,6 +175,49 @@ impl Database {
             ],
         )
         .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Reorder queue tabs atomically, updating `tab_order` in ascending order
+    /// for the provided tab IDs while keeping any unlisted tabs after them in
+    /// their existing relative order.
+    pub fn reorder_queues(&self, ordered_queue_ids: &[String]) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM queues ORDER BY tab_order ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let existing_set: std::collections::HashSet<&str> =
+            existing.iter().map(String::as_str).collect();
+        let mut seen = std::collections::HashSet::with_capacity(existing.len());
+        let mut final_order = Vec::with_capacity(existing.len());
+        for id in ordered_queue_ids {
+            if existing_set.contains(id.as_str()) && seen.insert(id.clone()) {
+                final_order.push(id.clone());
+            }
+        }
+        for id in existing {
+            if seen.insert(id.clone()) {
+                final_order.push(id);
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare("UPDATE queues SET tab_order = ?1 WHERE id = ?2")
+                .map_err(|e| e.to_string())?;
+            for (idx, id) in final_order.iter().enumerate() {
+                stmt.execute(params![idx as i32, id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -294,4 +337,75 @@ impl Database {
         Ok(())
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_queue(id: &str, name: &str, tab_order: i32) -> QueueTab {
+        QueueTab {
+            id: id.to_string(),
+            name: name.to_string(),
+            tab_order,
+            tab_type: TabType::Encode,
+            profile_id: None,
+            profile_name: None,
+            recipe: EncodeRecipe::archive_balanced_default(),
+            priority: ProcessPriority::Background,
+            recursive_import: true,
+            destination_root: None,
+            output_config: OutputConfig::default(),
+            keep_awake: true,
+            error_policy: ErrorPolicy::Continue,
+            min_savings_enabled: false,
+            min_savings_pct: 15.0,
+            min_savings_mb: 0.0,
+            cleanup_policy: CleanupPolicy::KeepOriginals,
+            full_decode_verify: false,
+            is_running: false,
+            is_paused: false,
+            pause_after_current: false,
+            waiting_reason: None,
+        }
+    }
+
+    #[test]
+    fn reorder_queues_persists_order_deduplicates_and_preserves_unlisted() {
+        let db = Database::in_memory().unwrap();
+        let initial_id = db.list_queues().unwrap()[0].id.clone();
+        db.upsert_queue(&test_queue("q-a", "A", 1)).unwrap();
+        db.upsert_queue(&test_queue("q-b", "B", 2)).unwrap();
+
+        db.reorder_queues(&[
+            "q-b".to_string(),
+            "missing".to_string(),
+            "q-b".to_string(),
+            initial_id.clone(),
+        ])
+        .unwrap();
+
+        let ids: Vec<(String, i32)> = db
+            .list_queues()
+            .unwrap()
+            .into_iter()
+            .map(|q| (q.id, q.tab_order))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("q-b".to_string(), 0),
+                (initial_id, 1),
+                ("q-a".to_string(), 2),
+            ]
+        );
+
+        // Stale upsert_queue clones must not clobber the reordered tab_order.
+        let mut stale_b = test_queue("q-b", "B renamed", 99);
+        stale_b.tab_order = 99;
+        db.upsert_queue(&stale_b).unwrap();
+        let updated_b = db.get_queue("q-b").unwrap().unwrap();
+        assert_eq!(updated_b.name, "B renamed");
+        assert_eq!(updated_b.tab_order, 0);
+    }
 }
