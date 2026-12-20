@@ -107,6 +107,7 @@ pub enum ButtonVariant {
     Secondary,
     Ghost,
     Danger,
+    DangerSoft,
     Warn,
     AccentSoft,
 }
@@ -140,6 +141,13 @@ fn button_palette(variant: ButtonVariant) -> (Rgba, Rgba, Rgba, Rgba, Rgba) {
             Palette::danger(),
             Palette::danger_fg(),
             Palette::danger(),
+            Palette::danger(),
+        ),
+        ButtonVariant::DangerSoft => (
+            Palette::danger_soft(),
+            Palette::danger(),
+            Palette::danger(),
+            Palette::danger().opacity(0.22),
             Palette::danger(),
         ),
         ButtonVariant::Warn => (
@@ -178,7 +186,10 @@ pub fn ui_button_with_icon(
         ButtonVariant::Primary | ButtonVariant::Danger | ButtonVariant::Warn => {
             FontWeight::SEMIBOLD
         }
-        ButtonVariant::Secondary | ButtonVariant::Ghost | ButtonVariant::AccentSoft => {
+        ButtonVariant::Secondary
+        | ButtonVariant::Ghost
+        | ButtonVariant::AccentSoft
+        | ButtonVariant::DangerSoft => {
             if size == ButtonSize::Md {
                 FontWeight::SEMIBOLD
             } else {

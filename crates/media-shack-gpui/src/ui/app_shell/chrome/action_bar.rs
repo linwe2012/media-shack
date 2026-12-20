@@ -306,41 +306,45 @@ impl MediaShackApp {
                             .map(|t| t.pause_after_current)
                             .unwrap_or(false);
                         el.child(
-                            ui_button_with_icon(
-                                "btn-pause-after",
-                                IconName::Pause,
-                                if pause_scheduled {
-                                    "Cancel pause"
+                            div()
+                                .id("btn-pause-after-wrap")
+                                .tooltip(shell_tooltip(if pause_scheduled {
+                                    "Cancel pausing after the current file"
                                 } else {
-                                    "Pause after current"
-                                },
-                                ButtonSize::Md,
-                                if pause_scheduled {
-                                    ButtonVariant::AccentSoft
-                                } else {
-                                    ButtonVariant::Secondary
-                                },
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(ref id) = qid_pause {
-                                        if let Err(err) = this.backend.pause_after_current(id) {
-                                            this.set_error(err);
+                                    "Pause queue after the current file finishes"
+                                }))
+                                .child(ui_button_with_icon(
+                                    "btn-pause-after",
+                                    Some(IconName::Pause),
+                                    if pause_scheduled {
+                                        "Cancel pause"
+                                    } else {
+                                        "Pause after current"
+                                    },
+                                    ButtonSize::Md,
+                                    if pause_scheduled {
+                                        ButtonVariant::AccentSoft
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                    None,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if let Some(ref id) = qid_pause {
+                                            if let Err(err) = this.backend.pause_after_current(id) {
+                                                this.set_error(err);
+                                            }
+                                            this.reload_meta_only(cx);
                                         }
-                                        this.reload_meta_only(cx);
-                                    }
-                                }),
-                            )
-                            .tooltip(shell_tooltip(if pause_scheduled {
-                                "Cancel pausing after the current file"
-                            } else {
-                                "Pause queue after the current file finishes"
-                            })),
+                                    }),
+                                )),
                         )
                         .child(ui_button_with_icon(
                             "btn-cancel-file",
-                            IconName::X,
+                            Some(IconName::X),
                             "Cancel file",
                             ButtonSize::Md,
                             ButtonVariant::DangerSoft,
+                            None,
                             cx.listener(|this, _, _, cx| {
                                 if let Err(err) = this.backend.cancel_current_file() {
                                     this.set_error(err);

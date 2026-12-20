@@ -551,10 +551,11 @@ impl MediaShackApp {
                                     .when(sources.len() > 1, |el| {
                                         el.child(ui_button_with_icon(
                                             "btn-pop-rescan-all",
-                                            if is_rescanning { IconName::X } else { IconName::RotateCcw },
+                                            Some(if is_rescanning { IconName::X } else { IconName::RotateCcw }),
                                             if is_rescanning { "Stop rescan" } else { "Rescan All" },
                                             ButtonSize::Md,
                                             if is_rescanning { ButtonVariant::AccentSoft } else { ButtonVariant::Secondary },
+                                            None,
                                             cx.listener(move |this, _, _, cx| {
                                                 if this.is_rescanning {
                                                     this.cancel_delta_rescan(cx);
@@ -646,10 +647,11 @@ impl MediaShackApp {
                                             .when(!is_virtual, |b| {
                                                 b.child(ui_button_with_icon(
                                                     SharedString::from(format!("pop-lineage-rescan-{idx}")),
-                                                    if is_rescanning { IconName::X } else { IconName::RotateCcw },
+                                                    Some(if is_rescanning { IconName::X } else { IconName::RotateCcw }),
                                                     if is_rescanning { "Stop" } else { "Rescan" },
                                                     ButtonSize::Sm,
                                                     if is_rescanning { ButtonVariant::AccentSoft } else { ButtonVariant::Secondary },
+                                                    None,
                                                     cx.listener(move |this, _, _, cx| {
                                                         if this.is_rescanning {
                                                             this.cancel_delta_rescan(cx);
