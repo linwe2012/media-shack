@@ -5,11 +5,10 @@ mod updates_tools;
 
 use super::MediaShackApp;
 use crate::ui::components::lucide_icon;
-use crate::ui::components::motion::{Entrance, Motion};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -168,23 +167,12 @@ impl SettingsView {
 
     fn jump_to_section(&mut self, id: &'static str, cx: &mut Context<Self>) {
         let visible = self.visible_sections();
-        let mut y_offset = 0.0f32;
-        let mut found = false;
-        for sec in &visible {
-            if sec.id == id {
-                found = true;
-                break;
-            }
-            y_offset += sec.approx_height + 14.0;
-        }
-        if !found {
+        let Some(idx) = visible.iter().position(|sec| sec.id == id) else {
             return;
-        }
+        };
         self.active_section = id;
         self.pinned_section = Some(id);
-        let max_y = f32::from(self.scroll_handle.max_offset().y).max(0.0);
-        let clamped_y = y_offset.min(max_y);
-        self.scroll_handle.set_offset(point(px(0.0), px(-clamped_y)));
+        self.scroll_handle.scroll_to_item(idx);
         cx.notify();
     }
 
@@ -349,7 +337,8 @@ impl Render for SettingsView {
                                     })
                                     .when(!is_visible, |d| d.opacity(0.35))
                                     .when(is_visible, |d| {
-                                        d.cursor_pointer()
+                                        d
+                                            .cursor_pointer()
                                             .hover(|s| {
                                                 s.bg(if is_active {
                                                     Palette::accent_soft()
@@ -453,7 +442,6 @@ impl Render for SettingsView {
                                         .child(
                                             div()
                                                 .id("st-search-clear")
-                                                .cursor_pointer()
                                                 .p(px(2.0))
                                                 .rounded(px(4.0))
                                                 .hover(|s| s.bg(Palette::hover_bg()))
@@ -483,7 +471,6 @@ impl Render for SettingsView {
                                     .h(px(30.0))
                                     .px(px(10.0))
                                     .rounded(px(8.0))
-                                    .cursor_pointer()
                                     .bg(Palette::surface_elevated())
                                     .border_1()
                                     .border_color(Palette::border())
@@ -542,7 +529,6 @@ impl Render for SettingsView {
                                 .child(
                                     div()
                                         .id("st-dismiss-banner")
-                                        .cursor_pointer()
                                         .p(px(2.0))
                                         .on_click(self.app_listener_local(cx, |this, _, _, _cx| {
                                             this.settings.settings_banner = None;
@@ -563,39 +549,44 @@ impl Render for SettingsView {
             })
             .child(
                 div()
-                    .id("settings-scroll")
-                    .track_scroll(&self.scroll_handle)
-                    .on_scroll(cx.listener(|this, _, _, cx| {
-                        this.clear_scroll_pin();
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, _| {
-                            this.clear_scroll_pin();
-                        }),
-                    )
-                    .flex()
-                    .flex_col()
-                    .items_center()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p(px(20.0))
+                    .overflow_hidden()
                     .child(
                         div()
+                            .id("settings-scroll")
+                            .absolute()
+                            .inset_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                this.clear_scroll_pin();
+                                cx.notify();
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.clear_scroll_pin();
+                                }),
+                            )
                             .flex()
                             .flex_col()
-                            .w_full()
-                            .max_w(px(900.0))
+                            .items_center()
                             .gap(px(14.0))
-                            .pb(px(28.0))
+                            .px(px(20.0))
+                            .pt(px(20.0))
+                            .pb(px(48.0))
                             .when(visible_sections.is_empty(), |page| {
                                 page.child(
                                     div()
                                         .flex()
                                         .flex_col()
                                         .items_center()
+                                        .flex_shrink_0()
+                                        .w_full()
+                                        .max_w(px(900.0))
                                         .gap(px(8.0))
                                         .p(px(28.0))
                                         .rounded(px(12.0))
@@ -629,7 +620,6 @@ impl Render for SettingsView {
                                                 .px(px(12.0))
                                                 .py(px(5.0))
                                                 .rounded(px(7.0))
-                                                .cursor_pointer()
                                                 .bg(Palette::accent())
                                                 .hover(|s| s.bg(Palette::accent_hover()))
                                                 .text_xs()
@@ -647,38 +637,46 @@ impl Render for SettingsView {
                                         ),
                                 )
                             })
-                            .children(visible_sections.iter().map(|sec| match sec.id {
-                                "sandbox" => self.render_sandbox_card(&app_entity, cx).into_any_element(),
-                                "appearance" => {
-                                    self.render_appearance_card(&app_entity, cx).into_any_element()
-                                }
-                                "status-bar" => {
-                                    self.render_status_bar_card(&app_entity, cx).into_any_element()
-                                }
-                                "updates" => {
-                                    self.render_updates_card(&app_entity, cx).into_any_element()
-                                }
-                                "tools" => {
-                                    self.render_tools_card(&app_entity, cx).into_any_element()
-                                }
-                                "cache" => {
-                                    self.render_cache_card(&app_entity, cx).into_any_element()
-                                }
-                                "privacy" => div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(14.0))
-                                    .child(self.render_privacy_llm_card(&app_entity, cx))
-                                    .child(self.render_vision_face_card(&app_entity, cx))
-                                    .into_any_element(),
-                                "ocr" => {
-                                    self.render_ocr_review_card(&app_entity, cx).into_any_element()
-                                }
-                                _ => div().into_any_element(),
-                            }))
-                            .enter("ms-settings-cards", Motion::Card),
+                            .children(visible_sections.iter().map(|sec| {
+                                let card = match sec.id {
+                                    "sandbox" => {
+                                        self.render_sandbox_card(&app_entity, cx).into_any_element()
+                                    }
+                                    "appearance" => self
+                                        .render_appearance_card(&app_entity, cx)
+                                        .into_any_element(),
+                                    "status-bar" => self
+                                        .render_status_bar_card(&app_entity, cx)
+                                        .into_any_element(),
+                                    "updates" => {
+                                        self.render_updates_card(&app_entity, cx).into_any_element()
+                                    }
+                                    "tools" => {
+                                        self.render_tools_card(&app_entity, cx).into_any_element()
+                                    }
+                                    "cache" => {
+                                        self.render_cache_card(&app_entity, cx).into_any_element()
+                                    }
+                                    "privacy" => div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(14.0))
+                                        .child(self.render_privacy_llm_card(&app_entity, cx))
+                                        .child(self.render_vision_face_card(&app_entity, cx))
+                                        .into_any_element(),
+                                    "ocr" => self
+                                        .render_ocr_review_card(&app_entity, cx)
+                                        .into_any_element(),
+                                    _ => div().into_any_element(),
+                                };
+                                div()
+                                    .w_full()
+                                    .max_w(px(900.0))
+                                    .flex_shrink_0()
+                                    .child(card)
+                            })),
                     )
-                    .overflow_y_scrollbar(),
+                    .child(Scrollbar::new(&self.scroll_handle).axis(ScrollbarAxis::Vertical)),
             )
             .into_any_element()
     }
