@@ -4,7 +4,8 @@ mod intelligence;
 mod updates_tools;
 
 use super::MediaShackApp;
-use crate::ui::components::lucide_icon;
+use crate::ui::components::{lucide_icon, ui_button, ButtonSize, ButtonVariant};
+use crate::ui::slider::{MediaSlider, MediaSliderEvent};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -12,6 +13,74 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis};
 use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+pub(super) fn parse_hex_rgb(input: &str) -> Option<u32> {
+    let trimmed = input.trim().trim_start_matches('#');
+    if trimmed.len() == 6 {
+        u32::from_str_radix(trimmed, 16).ok()
+    } else if trimmed.len() == 3 {
+        let mut chars = trimmed.chars();
+        let r = chars.next()?.to_digit(16)?;
+        let g = chars.next()?.to_digit(16)?;
+        let b = chars.next()?.to_digit(16)?;
+        Some(((r * 17) << 16) | ((g * 17) << 8) | (b * 17))
+    } else {
+        None
+    }
+}
+
+pub(super) fn rgb_to_hsl(rgb_val: u32) -> (f32, f32, f32) {
+    let r = ((rgb_val >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb_val >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb_val & 0xFF) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d < 1e-6 {
+        return (0.0, 0.0, l * 100.0);
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - r).abs() < 1e-6 {
+        ((g - b) / d) + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-6 {
+        ((b - r) / d) + 2.0
+    } else {
+        ((r - g) / d) + 4.0
+    };
+    h *= 60.0;
+    (h.clamp(0.0, 360.0), (s * 100.0).clamp(0.0, 100.0), (l * 100.0).clamp(0.0, 100.0))
+}
+
+pub(super) fn hsl_to_rgb(h: f32, s: f32, l: f32) -> u32 {
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let s = (s / 100.0).clamp(0.0, 1.0);
+    let l = (l / 100.0).clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = l - c * 0.5;
+    let (r1, g1, b1) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let r = ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let g = ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let b = ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | b
+}
 
 #[derive(Clone, Copy)]
 struct SettingsSectionDef {
@@ -33,7 +102,7 @@ const SECTIONS: &[SettingsSectionDef] = &[
     SettingsSectionDef {
         id: "appearance",
         label: "Appearance",
-        keywords: "theme dark light contrast accent font typography glass blur mica transparency window material",
+        keywords: "theme dark light contrast accent color custom hex font typography glass blur mica transparency window material",
         debug_only: false,
         approx_height: 520.0,
     },
@@ -92,7 +161,16 @@ pub(in crate::ui) struct SettingsView {
     active_section: &'static str,
     pinned_section: Option<&'static str>,
     scroll_handle: ScrollHandle,
+    pub(super) custom_accent_input: Entity<InputState>,
+    pub(super) custom_accent_open: bool,
+    pub(super) custom_hue_slider: Entity<MediaSlider>,
+    pub(super) custom_sat_slider: Entity<MediaSlider>,
+    pub(super) custom_lit_slider: Entity<MediaSlider>,
+    pub(super) custom_h: f32,
+    pub(super) custom_s: f32,
+    pub(super) custom_l: f32,
     _search_sub: Subscription,
+    _custom_accent_subs: Vec<Subscription>,
 }
 
 impl SettingsView {
@@ -113,6 +191,77 @@ impl SettingsView {
                 }
             }
         });
+        let initial_rgb = Palette::accent_rgb();
+        let (init_h, init_s, init_l) = rgb_to_hsl(initial_rgb);
+        let init_hex = format!("#{:06X}", initial_rgb);
+        let custom_accent_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("#3B82F6")
+                .default_value(init_hex)
+        });
+        let custom_hue_slider = cx.new(|_| MediaSlider::new_compact(0.0, 360.0, 1.0, init_h));
+        let custom_sat_slider = cx.new(|_| MediaSlider::new_compact(0.0, 100.0, 1.0, init_s));
+        let custom_lit_slider =
+            cx.new(|_| MediaSlider::new_compact(15.0, 85.0, 1.0, init_l.clamp(15.0, 85.0)));
+
+        let sub_hex = cx.subscribe(&custom_accent_input, |this, inp, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let raw = inp.read(cx).value().to_string();
+                if let Some(rgb_val) = parse_hex_rgb(&raw) {
+                    if rgb_val != Palette::accent_rgb() {
+                        let (h, s, l) = rgb_to_hsl(rgb_val);
+                        this.custom_h = h;
+                        this.custom_s = s;
+                        this.custom_l = l.clamp(15.0, 85.0);
+                        this.custom_hue_slider.update(cx, |sl, cx| sl.set_value(h, cx));
+                        this.custom_sat_slider.update(cx, |sl, cx| sl.set_value(s, cx));
+                        this.custom_lit_slider
+                            .update(cx, |sl, cx| sl.set_value(this.custom_l, cx));
+                        this.apply_custom_accent_rgb(rgb_val, cx);
+                    }
+                }
+            }
+        });
+        let sub_h = cx.subscribe_in(
+            &custom_hue_slider,
+            window,
+            |this, _, ev: &MediaSliderEvent, window, cx| {
+                let MediaSliderEvent::Change(v) = *ev;
+                this.custom_h = v;
+                let rgb_val = hsl_to_rgb(this.custom_h, this.custom_s, this.custom_l);
+                let hex = format!("#{:06X}", rgb_val);
+                this.custom_accent_input
+                    .update(cx, |inp, cx| inp.set_value(hex, window, cx));
+                this.apply_custom_accent_rgb(rgb_val, cx);
+            },
+        );
+        let sub_s = cx.subscribe_in(
+            &custom_sat_slider,
+            window,
+            |this, _, ev: &MediaSliderEvent, window, cx| {
+                let MediaSliderEvent::Change(v) = *ev;
+                this.custom_s = v;
+                let rgb_val = hsl_to_rgb(this.custom_h, this.custom_s, this.custom_l);
+                let hex = format!("#{:06X}", rgb_val);
+                this.custom_accent_input
+                    .update(cx, |inp, cx| inp.set_value(hex, window, cx));
+                this.apply_custom_accent_rgb(rgb_val, cx);
+            },
+        );
+        let sub_l = cx.subscribe_in(
+            &custom_lit_slider,
+            window,
+            |this, _, ev: &MediaSliderEvent, window, cx| {
+                let MediaSliderEvent::Change(v) = *ev;
+                this.custom_l = v;
+                let rgb_val = hsl_to_rgb(this.custom_h, this.custom_s, this.custom_l);
+                let hex = format!("#{:06X}", rgb_val);
+                this.custom_accent_input
+                    .update(cx, |inp, cx| inp.set_value(hex, window, cx));
+                this.apply_custom_accent_rgb(rgb_val, cx);
+            },
+        );
+
         let initial_section = if cfg!(debug_assertions) {
             "sandbox"
         } else {
@@ -125,8 +274,47 @@ impl SettingsView {
             active_section: initial_section,
             pinned_section: None,
             scroll_handle: ScrollHandle::new(),
+            custom_accent_input,
+            custom_accent_open: false,
+            custom_hue_slider,
+            custom_sat_slider,
+            custom_lit_slider,
+            custom_h: init_h,
+            custom_s: init_s,
+            custom_l: init_l.clamp(15.0, 85.0),
             _search_sub,
+            _custom_accent_subs: vec![sub_hex, sub_h, sub_s, sub_l],
         }
+    }
+
+    pub(super) fn sync_custom_accent_controls(
+        &mut self,
+        rgb_val: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (h, s, l) = rgb_to_hsl(rgb_val);
+        self.custom_h = h;
+        self.custom_s = s;
+        self.custom_l = l.clamp(15.0, 85.0);
+        self.custom_hue_slider.update(cx, |sl, cx| sl.set_value(h, cx));
+        self.custom_sat_slider.update(cx, |sl, cx| sl.set_value(s, cx));
+        self.custom_lit_slider
+            .update(cx, |sl, cx| sl.set_value(self.custom_l, cx));
+        let hex = format!("#{:06X}", rgb_val);
+        self.custom_accent_input
+            .update(cx, |inp, cx| inp.set_value(hex, window, cx));
+    }
+
+    pub(super) fn apply_custom_accent_rgb(&mut self, rgb_val: u32, cx: &mut Context<Self>) {
+        let hex = format!("#{:06X}", rgb_val);
+        let _ = self.app.update(cx, |app, app_cx| {
+            app.settings.ui_settings.accent = hex.clone();
+            Palette::set_accent_key(&hex, Some(app_cx));
+            app.persist_settings();
+            app_cx.notify();
+        });
+        cx.notify();
     }
 
     pub(in crate::ui) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -462,31 +650,16 @@ impl Render for SettingsView {
                                     }),
                             )
                             // ← Back button
-                            .child(
-                                div()
-                                    .id("btn-settings-back")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .h(px(30.0))
-                                    .px(px(10.0))
-                                    .rounded(px(8.0))
-                                    .bg(Palette::surface_elevated())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .hover(|s| {
-                                        s.bg(Palette::surface_elevated_hover())
-                                            .border_color(Palette::border_strong())
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(Palette::text())
-                                    .on_click(self.app_listener_shell(cx, |this, _, _, _cx| {
-                                        this.settings.settings_open = false;
-                                        this.settings.settings_tab_mounted = false;
-                                    }))
-                                    .child("← Back"),
-                            ),
+                            .child(ui_button(
+                                "btn-settings-back",
+                                "← Back",
+                                ButtonSize::Md,
+                                ButtonVariant::Secondary,
+                                self.app_listener_shell(cx, |this, _, _, _cx| {
+                                    this.settings.settings_open = false;
+                                    this.settings.settings_tab_mounted = false;
+                                }),
+                            )),
                     ),
             )
             .when_some(settings_banner, |el, msg| {
@@ -614,26 +787,20 @@ impl Render for SettingsView {
                                                 .child("Try searching for theme, font, ffmpeg, cache, privacy, or OCR."),
                                         )
                                         .child(
-                                            div()
-                                                .id("st-clear-no-match")
-                                                .mt(px(4.0))
-                                                .px(px(12.0))
-                                                .py(px(5.0))
-                                                .rounded(px(7.0))
-                                                .bg(Palette::accent())
-                                                .hover(|s| s.bg(Palette::accent_hover()))
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(Palette::accent_fg())
-                                                .on_click(cx.listener(|this, _, window, cx| {
+                                            div().mt(px(4.0)).child(ui_button(
+                                                "st-clear-no-match",
+                                                "Clear search",
+                                                ButtonSize::Md,
+                                                ButtonVariant::Primary,
+                                                cx.listener(|this, _, window, cx| {
                                                     this.search_query.clear();
                                                     this.pinned_section = None;
                                                     this.search_input.update(cx, |s, cx| {
                                                         s.set_value("", window, cx);
                                                     });
                                                     cx.notify();
-                                                }))
-                                                .child("Clear search"),
+                                                }),
+                                            )),
                                         ),
                                 )
                             })

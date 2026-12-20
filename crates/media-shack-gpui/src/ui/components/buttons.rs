@@ -31,7 +31,6 @@ pub fn toolbar_control_btn(id: impl Into<ElementId>, active: bool) -> Stateful<D
         .justify_center()
         .h(px(CTRL_BAR_HEIGHT))
         .rounded(px(CTRL_BAR_RADIUS))
-        .cursor_pointer()
         .active(|s| s.opacity(0.90))
         .border_1()
         .border_color(if active {
@@ -60,6 +59,221 @@ pub fn toolbar_control_btn(id: impl Into<ElementId>, active: bool) -> Stateful<D
         })
 }
 
+/// Unified button size scale aligned across GPUI and Tauri (`sm` = 24px, `md` = 30px, `lg` = 34px).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonSize {
+    Sm,
+    Md,
+    Lg,
+}
+
+impl ButtonSize {
+    pub const fn height(self) -> f32 {
+        match self {
+            Self::Sm => CTRL_H_SM,
+            Self::Md => CTRL_H_MD,
+            Self::Lg => CTRL_H_LG,
+        }
+    }
+
+    pub const fn radius(self) -> f32 {
+        match self {
+            Self::Sm => CTRL_RADIUS_SM,
+            Self::Md | Self::Lg => CTRL_RADIUS_MD,
+        }
+    }
+
+    pub const fn pad_x(self) -> f32 {
+        match self {
+            Self::Sm => 8.0,
+            Self::Md => 12.0,
+            Self::Lg => 14.0,
+        }
+    }
+
+    pub const fn icon_size(self) -> f32 {
+        match self {
+            Self::Sm => 11.5,
+            Self::Md => 13.0,
+            Self::Lg => 13.5,
+        }
+    }
+}
+
+/// Unified semantic button variants across the GPUI design system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonVariant {
+    Primary,
+    Secondary,
+    Ghost,
+    Danger,
+    Warn,
+    AccentSoft,
+}
+
+fn button_palette(variant: ButtonVariant) -> (Rgba, Rgba, Rgba, Rgba, Rgba) {
+    // (bg, border, fg, hover_bg, hover_border)
+    match variant {
+        ButtonVariant::Primary => (
+            Palette::accent(),
+            Palette::accent(),
+            Palette::accent_fg(),
+            Palette::accent_hover(),
+            Palette::accent_hover(),
+        ),
+        ButtonVariant::Secondary => (
+            Palette::surface_elevated(),
+            Palette::border(),
+            Palette::text(),
+            Palette::surface_elevated_hover(),
+            Palette::border_strong(),
+        ),
+        ButtonVariant::Ghost => (
+            rgba(0x00000000),
+            rgba(0x00000000),
+            Palette::text(),
+            Palette::hover_bg(),
+            rgba(0x00000000),
+        ),
+        ButtonVariant::Danger => (
+            Palette::danger(),
+            Palette::danger(),
+            Palette::danger_fg(),
+            Palette::danger(),
+            Palette::danger(),
+        ),
+        ButtonVariant::Warn => (
+            Palette::warn(),
+            Palette::warn(),
+            Palette::warn_fg(),
+            Palette::warn(),
+            Palette::warn(),
+        ),
+        ButtonVariant::AccentSoft => (
+            Palette::accent_soft(),
+            Palette::accent_border(),
+            Palette::accent_text(),
+            Palette::accent_soft(),
+            Palette::accent(),
+        ),
+    }
+}
+
+/// Canonical unified button primitive supporting `ButtonSize` (`Sm`/`Md`/`Lg`) and
+/// `ButtonVariant` (`Primary`/`Secondary`/`Ghost`/`Danger`/`Warn`/`AccentSoft`),
+/// optional leading icon, disabled tooltip, cursor pointer, and press feedback.
+pub fn ui_button_with_icon(
+    id: impl Into<ElementId>,
+    icon: Option<IconName>,
+    label: impl Into<SharedString>,
+    size: ButtonSize,
+    variant: ButtonVariant,
+    disabled_reason: Option<&'static str>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = id.into();
+    let label: SharedString = label.into();
+    let (bg, border, fg, hover_bg, hover_border) = button_palette(variant);
+    let weight = match variant {
+        ButtonVariant::Primary | ButtonVariant::Danger | ButtonVariant::Warn => {
+            FontWeight::SEMIBOLD
+        }
+        ButtonVariant::Secondary | ButtonVariant::Ghost | ButtonVariant::AccentSoft => {
+            if size == ButtonSize::Md {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            }
+        }
+    };
+    let mut button = div()
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(if size == ButtonSize::Sm { 4.0 } else { 6.0 }))
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .h(px(size.height()))
+        .px(px(size.pad_x()))
+        .rounded(px(size.radius()))
+        .text_xs()
+        .font_weight(weight)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg);
+    if let Some(icon_name) = icon {
+        let icon_color = if variant == ButtonVariant::Secondary && size == ButtonSize::Sm {
+            Palette::muted()
+        } else {
+            fg
+        };
+        button = button.child(lucide_icon(icon_name, size.icon_size(), icon_color));
+    }
+    button = button.child(label);
+    if let Some(reason) = disabled_reason {
+        return button
+            .opacity(0.55)
+            .tooltip(crate::ui::app_shell::shell_tooltip(reason))
+            .into_any_element();
+    }
+    let interactive = button
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .on_click(on_click);
+    super::motion::PressFeedback(id, interactive).into_any_element()
+}
+
+/// Canonical unified text button (`ButtonSize` × `ButtonVariant`).
+pub fn ui_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    size: ButtonSize,
+    variant: ButtonVariant,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    ui_button_with_icon(id, None, label, size, variant, None, on_click)
+}
+
+/// Canonical unified square icon-only button (`ButtonSize` × `ButtonVariant`).
+pub fn ui_icon_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    aria_label: impl Into<SharedString>,
+    size: ButtonSize,
+    variant: ButtonVariant,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id = id.into();
+    let aria_label: SharedString = aria_label.into();
+    let (bg, border, fg, hover_bg, hover_border) = button_palette(variant);
+    let interactive = div()
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .w(px(size.height()))
+        .h(px(size.height()))
+        .rounded(px(size.radius()))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .on_click(on_click)
+        .child(lucide_icon(icon, size.icon_size(), fg));
+    super::motion::PressFeedback(id, interactive).into_any_element()
+}
+
 /// Standard primary / secondary action button for modals, cards, and panels.
 pub fn modal_btn(
     id: impl Into<ElementId>,
@@ -79,59 +293,19 @@ pub fn modal_btn_when(
     disabled_reason: Option<&'static str>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let id = id.into();
-    let label: SharedString = label.into();
-    let button = div()
-        .id(id.clone())
-        .debug_selector(|| id.to_string())
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .h(px(CTRL_BAR_HEIGHT))
-        .px(px(12.0))
-        .rounded(px(CTRL_BAR_RADIUS))
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .bg(if primary {
-            Palette::accent()
+    ui_button_with_icon(
+        id,
+        None,
+        label,
+        ButtonSize::Md,
+        if primary {
+            ButtonVariant::Primary
         } else {
-            Palette::surface_elevated()
-        })
-        .border_1()
-        .border_color(if primary {
-            Palette::accent()
-        } else {
-            Palette::border()
-        })
-        .text_color(if primary {
-            Palette::accent_fg()
-        } else {
-            Palette::text()
-        })
-        .child(label);
-    if let Some(reason) = disabled_reason {
-        return button
-            .opacity(0.55)
-            .tooltip(crate::ui::app_shell::shell_tooltip(reason))
-            .into_any_element();
-    }
-    let interactive = button
-        .cursor_pointer()
-        .hover(move |s| {
-            if primary {
-                s.bg(Palette::accent_hover())
-                    .border_color(Palette::accent_hover())
-            } else {
-                s.bg(Palette::surface_elevated_hover())
-                    .border_color(Palette::border_strong())
-            }
-        })
-        .on_click(on_click);
-    super::motion::PressFeedback(id, interactive).into_any_element()
+            ButtonVariant::Secondary
+        },
+        disabled_reason,
+        on_click,
+    )
 }
 
 /// Compact icon + label pill action button used in inspector / detail headers.
@@ -142,50 +316,19 @@ pub fn detail_pill_btn(
     primary: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let id = id.into();
-    let label: SharedString = label.into();
-    let button = div()
-        .id(id.clone())
-        .role(Role::Button)
-        .aria_label(label.clone())
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .h(px(CTRL_H_SM))
-        .px(px(8.0))
-        .rounded(px(CTRL_RADIUS_SM))
-        .cursor_pointer()
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
-        .bg(if primary {
-            Palette::accent_soft()
+    ui_button_with_icon(
+        id,
+        Some(icon),
+        label,
+        ButtonSize::Sm,
+        if primary {
+            ButtonVariant::AccentSoft
         } else {
-            Palette::surface()
-        })
-        .border_1()
-        .border_color(if primary {
-            Palette::accent_border()
-        } else {
-            Palette::border()
-        })
-        .text_color(if primary {
-            Palette::accent_text()
-        } else {
-            Palette::text()
-        })
-        .hover(|s| s.bg(Palette::hover_bg()))
-        .on_click(on_click)
-        .child(lucide_icon(
-            icon,
-            11.0,
-            if primary {
-                Palette::accent_text()
-            } else {
-                Palette::muted()
-            },
-        ))
-        .child(label);
-    super::motion::PressFeedback(id, button)
+            ButtonVariant::Secondary
+        },
+        None,
+        on_click,
+    )
 }
 
 /// Unified segmented `Files | Folder` add-media control shared by the Action Bar
@@ -204,7 +347,6 @@ pub fn status_bar_btn(id: impl Into<ElementId>, active: bool) -> Stateful<Div> {
         .gap(px(6.0))
         .h_full()
         .px(px(10.0))
-        .cursor_pointer()
         .text_size(px(11.5))
         .text_color(Palette::text())
         .bg(if active {
@@ -261,7 +403,6 @@ pub fn add_media_segmented_group(
                 .gap(px(5.0))
                 .h_full()
                 .px(px(pad_x))
-                .cursor_pointer()
                 .border_r_1()
                 .border_color(Palette::border())
                 .text_xs()
@@ -281,7 +422,6 @@ pub fn add_media_segmented_group(
                 .gap(px(5.0))
                 .h_full()
                 .px(px(pad_x))
-                .cursor_pointer()
                 .text_xs()
                 .text_color(Palette::text())
                 .hover(|s| s.bg(Palette::seg_active()))
@@ -313,7 +453,6 @@ pub fn empty_media_actions(
                 .h(px(CTRL_H_LG))
                 .px(px(14.0))
                 .rounded(px(CTRL_RADIUS_MD))
-                .cursor_pointer()
                 .bg(Palette::accent())
                 .hover(|s| s.bg(Palette::accent_hover()))
                 .text_xs()
@@ -336,7 +475,6 @@ pub fn empty_media_actions(
                 .h(px(CTRL_H_LG))
                 .px(px(14.0))
                 .rounded(px(CTRL_RADIUS_MD))
-                .cursor_pointer()
                 .bg(Palette::surface_elevated())
                 .border_1()
                 .border_color(Palette::border_strong())
@@ -373,7 +511,6 @@ pub fn question_button(
         .items_center()
         .justify_center()
         .rounded_full()
-        .cursor_pointer()
         .text_size(px(10.0))
         .font_weight(FontWeight::SEMIBOLD)
         .border_1()

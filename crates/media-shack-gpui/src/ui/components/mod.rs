@@ -17,7 +17,8 @@ pub mod toggles;
 
 pub use buttons::{
     add_media_segmented_group, detail_pill_btn, empty_media_actions, lucide_icon, modal_btn,
-    modal_btn_when, status_bar_btn, status_bar_sep, toolbar_control_btn, CTRL_BAR_HEIGHT,
+    modal_btn_when, status_bar_btn, status_bar_sep, toolbar_control_btn, ui_button,
+    ui_button_with_icon, ui_icon_button, ButtonSize, ButtonVariant, CTRL_BAR_HEIGHT,
     CTRL_BAR_INNER_HEIGHT, CTRL_BAR_INNER_RADIUS, CTRL_BAR_RADIUS, CTRL_H_LG, CTRL_H_MD,
     CTRL_H_SM, CTRL_RADIUS_MD, CTRL_RADIUS_SM,
 };

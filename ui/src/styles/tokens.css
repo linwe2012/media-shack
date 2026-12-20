@@ -70,6 +70,59 @@
 }
 
 * { box-sizing: border-box; }
+html {
+  cursor: default;
+  overscroll-behavior: none;
+}
+
+body {
+  overscroll-behavior: none;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"],
+:root[data-theme="high-contrast"] {
+  color-scheme: dark;
+}
+
+/* Desktop Feel (DN-01 / DN-02 / DN-03 / DN-04 / DN-05): native arrow cursor on desktop controls,
+   hand cursor only on external links, non-selectable UI chrome so dragging never selects text,
+   and explicit text selection on errors, file names/paths, FFmpeg commands/output, and previews. */
+button,
+[role="button"],
+[role="tab"],
+[role="menuitem"],
+[role="switch"],
+[role="checkbox"],
+summary,
+label,
+select,
+input[type="checkbox"],
+input[type="radio"],
+input[type="range"] {
+  cursor: default;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]),
+textarea,
+[contenteditable="true"] {
+  cursor: text;
+}
+
+a[href^="http"],
+a[href^="mailto:"] {
+  cursor: pointer;
+}
+
+img,
+svg {
+  -webkit-user-drag: none;
+  user-drag: none;
+}
+
 html, body {
   margin: 0;
   padding: 0;
@@ -81,6 +134,70 @@ html, body {
   line-height: 1.4;
   background: var(--bg);
   color: var(--text);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.tc-error-msg,
+.tc-error-log-wrap,
+.tc-error-log-cmd,
+.tc-error-log-pre,
+.tc-tolerant-advice,
+.tc-compact-error,
+.tc-compact-error-message,
+.qp-inline-err-row,
+.edit-error-card,
+.pg-error-banner,
+.compare-err,
+.out-live-err,
+.col-pop-regex-err,
+.workspace-load-error,
+.rep-logs,
+.rep-path,
+.repair-result-panel,
+.repair-results,
+.toast-msg,
+.banner,
+.job-name,
+.tc-compact-path,
+.tc-path,
+.tc-gallery-title,
+.qp-group-title-line strong,
+td[data-column="video"] strong,
+.qp-tel-name,
+.qp-tel-running-name,
+.qp-dist-name,
+.dup-card-name,
+.dup-file-name,
+.dup-keep-name,
+.fwd-new-name,
+.pg-clip-name,
+.bg-task-item-name,
+.status-encode-item-name,
+.mt-readout-name,
+.jd-path-row,
+.jrm-destination-path,
+.lineage-source-path,
+.status-bar-lineage-path,
+.out-dest-path,
+.settings-tool-path,
+.col-path,
+.setup-command-pre,
+.setup-command-drawer pre,
+.out-live-preview,
+.out-live-path,
+.org-move-preview,
+.org-preview-wrap,
+#lbl-out-preview-sample,
+.lib-inspector-content,
+.job-expand-details,
+pre,
+code,
+input,
+textarea,
+[contenteditable="true"] {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 button, input, select, select option, select optgroup, textarea {
@@ -133,7 +250,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   border-radius: 6px 6px 0 0;
   background: transparent;
   color: var(--text-muted);
-  cursor: pointer;
+  cursor: default;
   white-space: nowrap;
   font-size: 13px;
 }
@@ -149,7 +266,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   border: none;
   background: transparent;
   color: var(--text-muted);
-  cursor: pointer;
+  cursor: default;
   padding: 0 3px;
   border-radius: 3px;
 }
@@ -171,7 +288,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  cursor: pointer;
+  cursor: default;
   font-size: 12px;
 }
 .dot {
@@ -214,28 +331,51 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 6px 12px;
-  border-radius: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 8px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-  cursor: pointer;
-  font-size: 13px;
+  cursor: default;
+  font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
 }
 .btn:hover:not(:disabled) { background: var(--surface-2); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn-sm { padding: 4px 8px; font-size: 12px; }
+.btn-sm { height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; gap: 4px; }
+.btn-md { height: 30px; padding: 0 12px; border-radius: 8px; font-size: 12px; gap: 6px; }
+.btn-lg { height: 34px; padding: 0 14px; border-radius: 8px; font-size: 12.5px; font-weight: 600; gap: 6px; }
+.btn-icon { width: 30px; padding: 0; }
+.btn-icon.btn-sm { width: 24px; padding: 0; }
+.btn-icon.btn-lg { width: 34px; padding: 0; }
 .btn-primary {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--accent-fg);
+  font-weight: 600;
 }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .btn-secondary { background: var(--surface-2); }
 .btn-secondary:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, var(--surface-2)); }
 .btn-ghost { border-color: transparent; background: transparent; }
 .btn-ghost:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 10%, transparent); }
+.btn-accent-soft {
+  background: color-mix(in srgb, var(--accent-solid, var(--accent)) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent-solid, var(--accent)) 36%, transparent);
+  color: var(--accent-text, var(--accent));
+}
+.btn-accent-soft:hover:not(:disabled) {
+  border-color: var(--accent-solid, var(--accent));
+}
+.btn-warn {
+  background: var(--warn);
+  border-color: var(--warn);
+  color: #111111;
+  font-weight: 600;
+}
+.btn-warn:hover:not(:disabled) { opacity: 0.9; }
 .btn-danger-outline { border-color: var(--err); color: var(--err); }
 .btn-stop-quiet {
   border-color: transparent;
@@ -266,13 +406,13 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   border-color: transparent;
   background: color-mix(in srgb, var(--text) 14%, var(--surface-3, var(--surface-2)));
 }
-.btn-danger { background: var(--err); border-color: var(--err); color: #fff; }
+.btn-danger { background: var(--err); border-color: var(--err); color: #fff; font-weight: 600; }
 
 .toggle-inline {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  cursor: pointer;
+  cursor: default;
   color: var(--text-muted);
   font-size: 12px;
 }
@@ -285,7 +425,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focu
   font-size: 12px;
   color: var(--text);
 }
-.counts-pill { cursor: pointer; }
+.counts-pill { cursor: default; }
 
 .config-strip {
   background: var(--surface);
@@ -339,7 +479,7 @@ select, input[type="number"], input[type="text"] {
 .field { display: flex; flex-direction: column; gap: 3px; }
 .field label { font-size: 12px; color: var(--text-muted); }
 .inline-row { display: flex; align-items: center; gap: 6px; }
-.check-row { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; }
+.check-row { display: flex; align-items: center; gap: 6px; cursor: default; font-size: 12px; }
 .hint { font-size: 11px; color: var(--text-muted); }
 
 .banner-area { display: flex; flex-direction: column; }
@@ -445,7 +585,7 @@ select, input[type="number"], input[type="text"] {
   border: none;
   background: transparent;
   color: var(--text-muted);
-  cursor: pointer;
+  cursor: default;
   border-radius: 4px;
 }
 .disclosure-btn:hover { background: var(--surface-2); color: var(--text); }

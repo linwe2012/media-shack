@@ -3,11 +3,14 @@ use crate::backend::AppUiSettings;
 use crate::mpv_player::MpvPlayer;
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{
-    modal_btn, render_toggle_pill, seg_option, seg_track_bar, seg_option_base,
-    settings_status_pill, toggles::switch_row, SettingsPillTone, CTRL_H_MD, CTRL_RADIUS_MD,
-    CTRL_RADIUS_SM,
+    lucide_icon, modal_btn, render_toggle_pill, seg_option, seg_option_base, seg_track_bar,
+    settings_status_pill, toggles::switch_row, ui_button, ButtonSize, ButtonVariant,
+    SettingsPillTone, CTRL_H_MD, CTRL_RADIUS_MD, CTRL_RADIUS_SM,
 };
 use crate::ui::theme::Palette;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
+use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -231,10 +234,14 @@ impl SettingsView {
                                                                     SharedString::from(format!("st-ac-{key}")),
                                                                     on,
                                                                     false,
-                                                                    self.app_listener_shell(cx, move |this, _, _, cx| {
-                                                                        this.settings.ui_settings.accent = key.to_string();
-                                                                        Palette::set_accent_key(key, Some(cx));
-                                                                        this.persist_settings();
+                                                                    cx.listener(move |this, _, window, cx| {
+                                                                        let _ = this.app.update(cx, |app, app_cx| {
+                                                                            app.settings.ui_settings.accent = key.to_string();
+                                                                            Palette::set_accent_key(key, Some(app_cx));
+                                                                            app.persist_settings();
+                                                                            app_cx.notify();
+                                                                        });
+                                                                        this.sync_custom_accent_controls(Palette::accent_rgb(), window, cx);
                                                                         cx.notify();
                                                                     }),
                                                                 )
@@ -259,7 +266,7 @@ impl SettingsView {
                                                             .border_1()
                                                             .border_color(Palette::border())
                                                             .children(swatches.into_iter().map(|(hex, col)| {
-                                                                let on = s.accent == hex;
+                                                                let on = s.accent.eq_ignore_ascii_case(hex);
                                                                 div()
                                                                     .id(SharedString::from(format!("st-sw-{hex}")))
                                                                     .role(Role::Button)
@@ -267,13 +274,13 @@ impl SettingsView {
                                                                     .aria_toggled(on.into())
                                                                     .tab_index(0)
                                                                     .focus_visible(|s| s.shadow(Palette::focus_ring()))
+                                                                    .cursor_pointer()
                                                                     .when(!on, |el| el.hover(|s| s.bg(Palette::hover_bg())))
                                                                     .w(px(24.0))
                                                                     .h(px(24.0))
                                                                     .border_1()
                                                                     .border_color(if on { Palette::text() } else { rgba(0x00000000) })
                                                                     .rounded(px(CTRL_RADIUS_SM))
-                                                                    .cursor_pointer()
                                                                     .flex()
                                                                     .items_center()
                                                                     .justify_center()
@@ -282,28 +289,250 @@ impl SettingsView {
                                                                     } else {
                                                                         rgba(0x00000000)
                                                                     })
-                                                                    .on_click(self.app_listener_shell(cx, move |this, _, _, cx| {
-                                                                        this.settings.ui_settings.accent = hex.to_string();
-                                                                        Palette::set_accent_key(hex, Some(cx));
-                                                                        this.persist_settings();
+                                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                                        let _ = this.app.update(cx, |app, app_cx| {
+                                                                            app.settings.ui_settings.accent = hex.to_string();
+                                                                            Palette::set_accent_key(hex, Some(app_cx));
+                                                                            app.persist_settings();
+                                                                            app_cx.notify();
+                                                                        });
+                                                                        this.sync_custom_accent_controls(Palette::accent_rgb(), window, cx);
                                                                         cx.notify();
                                                                     }))
                                                                     .child(div().w(px(12.0)).h(px(12.0)).rounded_full().bg(col))
                                                             }))
-                                                            .child(
+                                                            .child({
+                                                                let picker_open = self.custom_accent_open;
+                                                                let is_custom = !matches!(s.accent.as_str(), "neutral" | "amber" | "sage")
+                                                                    && !swatches.iter().any(|(hex, _)| s.accent.eq_ignore_ascii_case(hex));
+                                                                let active_swatch = rgb(Palette::accent_rgb());
                                                                 div()
+                                                                    .id("st-ac-custom-toggle")
+                                                                    .role(Role::Button)
+                                                                    .aria_label("Customize accent color")
+                                                                    .aria_expanded(picker_open)
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(5.0))
+                                                                    .h(px(24.0))
                                                                     .px(px(7.0))
-                                                                    .py(px(2.0))
-                                                                    .rounded(px(5.0))
-                                                                    .bg(Palette::surface())
+                                                                    .rounded(px(CTRL_RADIUS_SM))
+                                                                    .bg(if picker_open || is_custom {
+                                                                        Palette::seg_active()
+                                                                    } else {
+                                                                        Palette::surface()
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if picker_open || is_custom {
+                                                                        Palette::accent_border()
+                                                                    } else {
+                                                                        rgba(0x00000000)
+                                                                    })
+                                                                    .hover(|s| s.bg(Palette::hover_bg()))
                                                                     .text_xs()
-                                                                    .text_color(Palette::muted())
-                                                                    .child(active_hex),
-                                                            ),
+                                                                    .text_color(if picker_open || is_custom {
+                                                                        Palette::text()
+                                                                    } else {
+                                                                        Palette::muted()
+                                                                    })
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                                        this.custom_accent_open = !this.custom_accent_open;
+                                                                        if this.custom_accent_open {
+                                                                            this.sync_custom_accent_controls(Palette::accent_rgb(), window, cx);
+                                                                        }
+                                                                        cx.notify();
+                                                                    }))
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(10.0))
+                                                                            .h(px(10.0))
+                                                                            .rounded_full()
+                                                                            .bg(active_swatch)
+                                                                            .border_1()
+                                                                            .border_color(Palette::border_strong()),
+                                                                    )
+                                                                    .child(active_hex.clone())
+                                                                    .child(lucide_icon(
+                                                                        if picker_open {
+                                                                            IconName::ChevronUp
+                                                                        } else {
+                                                                            IconName::ChevronDown
+                                                                        },
+                                                                        11.0,
+                                                                        Palette::muted(),
+                                                                    ))
+                                                            }),
                                                     ),
                                             ),
                                     ),
                             )
+                            .when(self.custom_accent_open, |el| {
+                                let spectrum_swatches: &[u32] = &[
+                                    0xEF4444, 0xF97316, 0xF59E0B, 0xEAB308, 0x84CC16, 0x22C55E,
+                                    0x10B981, 0x14B8A6, 0x06B6D4, 0x0EA5E9, 0x3B82F6, 0x6366F1,
+                                    0x8B5CF6, 0xA855F7, 0xD946EF, 0xEC4899, 0xF43F5E, 0xFB7185,
+                                    0x38BDF8, 0x34D399, 0xA3E635, 0xFBBF24, 0x94A3B8, 0xE2E8F0,
+                                ];
+                                let preview_col = rgb(Palette::accent_rgb());
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(10.0))
+                                        .p(px(12.0))
+                                        .rounded(px(10.0))
+                                        .bg(Palette::canvas())
+                                        .border_1()
+                                        .border_color(Palette::border())
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(10.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(8.0))
+                                                        .child(
+                                                            div()
+                                                                .w(px(22.0))
+                                                                .h(px(22.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(preview_col)
+                                                                .border_1()
+                                                                .border_color(Palette::border_strong()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(Palette::text())
+                                                                .child("Custom Accent Color"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(104.0))
+                                                                .h(px(26.0))
+                                                                .px(px(7.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(Palette::surface())
+                                                                .border_1()
+                                                                .border_color(Palette::border())
+                                                                .flex()
+                                                                .items_center()
+                                                                .child(
+                                                                    Input::new(&self.custom_accent_input)
+                                                                        .with_size(ComponentSize::XSmall)
+                                                                        .appearance(false)
+                                                                        .w_full()
+                                                                        .py_0()
+                                                                        .bg(rgba(0x00000000))
+                                                                        .border_0(),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(ui_button(
+                                                    "st-ac-custom-done",
+                                                    "Done",
+                                                    ButtonSize::Sm,
+                                                    ButtonVariant::Secondary,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.custom_accent_open = false;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(5.0))
+                                                .children(spectrum_swatches.iter().copied().map(|hex_val| {
+                                                    let is_cur = Palette::accent_rgb() == hex_val;
+                                                    div()
+                                                        .id(SharedString::from(format!("st-spec-{hex_val:06X}")))
+                                                        .role(Role::Button)
+                                                        .aria_label(SharedString::from(format!("Pick #{hex_val:06X}")))
+                                                        .cursor_pointer()
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(rgb(hex_val))
+                                                        .border_1()
+                                                        .border_color(if is_cur {
+                                                            Palette::text()
+                                                        } else {
+                                                            Palette::border()
+                                                        })
+                                                        .hover(|s| s.opacity(0.85))
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.sync_custom_accent_controls(hex_val, window, cx);
+                                                            this.apply_custom_accent_rgb(hex_val, cx);
+                                                        }))
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .flex_1()
+                                                        .gap(px(3.0))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .text_size(px(10.5))
+                                                                .child(div().text_color(Palette::muted()).child("Hue"))
+                                                                .child(div().text_color(Palette::text()).child(format!("{}°", self.custom_h.round() as i32))),
+                                                        )
+                                                        .child(self.custom_hue_slider.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .flex_1()
+                                                        .gap(px(3.0))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .text_size(px(10.5))
+                                                                .child(div().text_color(Palette::muted()).child("Saturation"))
+                                                                .child(div().text_color(Palette::text()).child(format!("{}%", self.custom_s.round() as i32))),
+                                                        )
+                                                        .child(self.custom_sat_slider.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .flex_1()
+                                                        .gap(px(3.0))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_between()
+                                                                .text_size(px(10.5))
+                                                                .child(div().text_color(Palette::muted()).child("Lightness"))
+                                                                .child(div().text_color(Palette::text()).child(format!("{}%", self.custom_l.round() as i32))),
+                                                        )
+                                                        .child(self.custom_lit_slider.clone()),
+                                                ),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
