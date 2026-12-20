@@ -193,6 +193,22 @@
   border-radius: 5px;
 }
 
+/* Transcode toolbar list/grid icon switcher sits beside 28px .btn-sm controls */
+.enc-unified-right .mode-switcher.mode-switcher-sm {
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  align-items: center;
+}
+
+.enc-unified-right .mode-switcher.mode-switcher-sm .tab-mode-btn.enc-icon-btn {
+  height: 28px;
+  width: 28px;
+  padding: 0;
+  border-radius: 6px;
+}
+
 .seg.seg-bare .tab-mode-btn.active,
 .mode-switcher.mode-switcher-bare .tab-mode-btn.active {
   box-shadow: none;
