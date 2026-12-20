@@ -560,35 +560,46 @@
   <div class="settings-appearance-row">
     <div class="field-block settings-field">
       <span class="field-label">Theme Mode</span>
-      <div class="mode-switcher settings-seg" role="group" aria-label="Theme Mode">
-        <button type="button" class="tab-mode-btn" class:active={settingsView.theme === 'auto'} aria-pressed={settingsView.theme === 'auto'} onclick={() => emit('ms-settings-theme', { theme: 'auto' })}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" stroke="none" opacity="0.28"/></svg>
-          <span>Auto</span>
-        </button>
-        <button type="button" class="tab-mode-btn" class:active={settingsView.theme === 'dark'} aria-pressed={settingsView.theme === 'dark'} onclick={() => emit('ms-settings-theme', { theme: 'dark' })}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
-          <span>Dark</span>
-        </button>
-        <button type="button" class="tab-mode-btn" class:active={settingsView.theme === 'light'} aria-pressed={settingsView.theme === 'light'} onclick={() => emit('ms-settings-theme', { theme: 'light' })}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
-          <span>Light</span>
-        </button>
-        <button type="button" class="tab-mode-btn" class:active={settingsView.theme === 'high-contrast'} aria-pressed={settingsView.theme === 'high-contrast'} onclick={() => emit('ms-settings-theme', { theme: 'high-contrast' })}>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor"/></svg>
-          <span>High Contrast</span>
-        </button>
-      </div>
+      <SegmentedControl
+        className="settings-seg"
+        ariaLabel="Theme Mode"
+        value={settingsView.theme}
+        options={[
+          { value: 'auto', label: 'Auto' },
+          { value: 'dark', label: 'Dark' },
+          { value: 'light', label: 'Light' },
+          { value: 'high-contrast', label: 'High Contrast' },
+        ]}
+        onchange={(theme) => emit('ms-settings-theme', { theme })}
+      >
+        {#snippet content(opt)}
+          {#if opt.value === 'auto'}
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 0 0 18Z" fill="currentColor" stroke="none" opacity="0.28"/></svg>
+          {:else if opt.value === 'dark'}
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          {:else if opt.value === 'light'}
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+          {:else}
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3v18"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor"/></svg>
+          {/if}
+          <span>{opt.label}</span>
+        {/snippet}
+      </SegmentedControl>
     </div>
     <div class="field-block settings-field">
       <span class="field-label">Accent Color</span>
       <div class="inline-row" style="gap:8px;flex-wrap:wrap;align-items:center;">
-        <div class="mode-switcher settings-seg" role="group" aria-label="Accent Palette">
-          {#each accentOptions as option (option.key)}
-            <button type="button" class="tab-mode-btn" class:active={settingsView.accent === option.key} aria-pressed={settingsView.accent === option.key} onclick={() => emit('ms-settings-accent', { accent: option.key })}>
-              <span class="accent-dot" data-accent-pick={option.key}></span><span>{option.label}</span>
-            </button>
-          {/each}
-        </div>
+        <SegmentedControl
+          className="settings-seg"
+          ariaLabel="Accent Palette"
+          value={settingsView.accent}
+          options={accentOptions.map((option) => ({ value: option.key, label: option.label }))}
+          onchange={(accent) => emit('ms-settings-accent', { accent })}
+        >
+          {#snippet content(opt)}
+            <span class="accent-dot" data-accent-pick={opt.value}></span><span>{opt.label}</span>
+          {/snippet}
+        </SegmentedControl>
         <div class="mode-switcher settings-seg" role="group" aria-label="Custom Accent Swatches">
           {#each swatches as hex (hex)}
             <button type="button" class="settings-swatch-btn" class:active={settingsView.accent === 'custom' && settingsView.customHex === hex} aria-pressed={settingsView.accent === 'custom' && settingsView.customHex === hex} aria-label={`Use ${hex} accent`} title={`Use ${hex}`} onclick={() => emit('ms-settings-accent', { accent: 'custom', hex })}>

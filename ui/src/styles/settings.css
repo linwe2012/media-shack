@@ -743,6 +743,8 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
 :root:not([data-theme="high-contrast"]) .seg-grid-2,
 :root:not([data-theme="high-contrast"]) .seg-grid-3,
 :root:not([data-theme="high-contrast"]) .seg-grid-4,
+:root:not([data-theme="high-contrast"]) .seg-grid-5,
+:root:not([data-theme="high-contrast"]) .seg-grid-6,
 :root:not([data-theme="high-contrast"]) .mode-switcher,
 :root:not([data-theme="high-contrast"]) .sidebar-switcher {
   background: var(--seg-track-bg);

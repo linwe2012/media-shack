@@ -485,7 +485,7 @@
 
 .mode-switcher.settings-seg .tab-mode-btn {
   padding: 5px 11px;
-  border-radius: 9px;
+  border-radius: var(--seg-radius-inner, 6px);
   border: none;
   background: transparent;
   color: var(--muted);

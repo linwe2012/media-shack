@@ -49,81 +49,22 @@ impl MediaShackApp {
                     .p(px(10.0))
                     .border_b_1()
                     .border_color(Palette::border())
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.0))
-                            .p(px(3.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .child(
-                                div()
-                                    .id("sb-setup")
-                                    .flex_1()
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(if self.sidebar_tab == SidebarTab::Setup {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if self.sidebar_tab == SidebarTab::Setup {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .when(self.sidebar_tab != SidebarTab::Setup, |el| {
-                                        el.hover(|s| {
-                                            s.bg(Palette::hover_bg()).text_color(Palette::text())
-                                        })
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sidebar_tab = SidebarTab::Setup;
-                                        cx.notify();
-                                    }))
-                                    .child(tab_left_label),
-                            )
-                            .child(
-                                div()
-                                    .id("sb-job")
-                                    .flex_1()
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(if self.sidebar_tab == SidebarTab::JobDetails {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if self.sidebar_tab == SidebarTab::JobDetails {
-                                        Palette::text()
-                                    } else {
-                                        Palette::muted()
-                                    })
-                                    .when(self.sidebar_tab != SidebarTab::JobDetails, |el| {
-                                        el.hover(|s| {
-                                            s.bg(Palette::hover_bg()).text_color(Palette::text())
-                                        })
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sidebar_tab = SidebarTab::JobDetails;
-                                        this.sync_inline_preview_for_selected(cx);
-                                        cx.notify();
-                                    }))
-                                    .child(tab_right_label),
-                            ),
-                    ),
+                    .child(sidebar_seg_pair(
+                        "sb-setup",
+                        tab_left_label,
+                        "sb-job",
+                        tab_right_label,
+                        self.sidebar_tab == SidebarTab::Setup,
+                        cx.listener(|this, _, _, cx| {
+                            this.sidebar_tab = SidebarTab::Setup;
+                            cx.notify();
+                        }),
+                        cx.listener(|this, _, _, cx| {
+                            this.sidebar_tab = SidebarTab::JobDetails;
+                            this.sync_inline_preview_for_selected(cx);
+                            cx.notify();
+                        }),
+                    )),
             )
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(

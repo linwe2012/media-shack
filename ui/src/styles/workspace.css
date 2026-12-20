@@ -678,16 +678,16 @@
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
-  padding: 2px;
-  border-radius: 8px;
+  padding: var(--seg-pad, 2px);
+  border-radius: var(--seg-radius-outer, 8px);
   background: var(--surface-2);
   border: 1px solid var(--seg-track-border, var(--border));
-  gap: 2px;
+  gap: var(--seg-gap, 2px);
 }
 
 .sidebar-tab-btn {
   padding: 7px 8px;
-  border-radius: 6px;
+  border-radius: var(--seg-radius-inner, 6px);
   border: none;
   background: transparent;
   color: var(--muted);
@@ -848,11 +848,13 @@
 
 .seg-grid-2,
 .seg-grid-3,
-.seg-grid-4 {
+.seg-grid-4,
+.seg-grid-5,
+.seg-grid-6 {
   display: grid;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 8px;
+  gap: var(--seg-gap, 2px);
+  padding: var(--seg-pad, 2px);
+  border-radius: var(--seg-radius-outer, 8px);
   background: var(--surface-2);
   border: 1px solid var(--seg-track-border, var(--border));
 }
@@ -860,10 +862,12 @@
 .seg-grid-2 { grid-template-columns: 1fr 1fr; }
 .seg-grid-3 { grid-template-columns: repeat(3, 1fr); }
 .seg-grid-4 { grid-template-columns: repeat(4, 1fr); }
+.seg-grid-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.seg-grid-6 { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 
 .seg-btn {
   padding: 6px 8px;
-  border-radius: 6px;
+  border-radius: var(--seg-radius-inner, 6px);
   border: none;
   background: transparent;
   color: var(--muted);

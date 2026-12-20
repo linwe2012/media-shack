@@ -54,7 +54,7 @@ pub fn seg_track_grid() -> Div {
         .flex_col()
         .gap(px(2.0))
         .p(px(2.0))
-        .rounded(px(7.0))
+        .rounded(px(CTRL_BAR_RADIUS))
         .bg(Palette::seg_track())
         .border_1()
         .border_color(Palette::border())
@@ -87,8 +87,10 @@ pub fn seg_option_base(
     flex_fill: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let id = id.into();
     let mut d = div()
-        .id(id)
+        .id(id.clone())
+        .debug_selector(|| id.to_string())
         .role(Role::Button)
         .aria_toggled(active.into())
         .h(px(CTRL_BAR_INNER_HEIGHT))

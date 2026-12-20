@@ -1,4 +1,4 @@
-use super::buttons::lucide_icon;
+use super::buttons::{lucide_icon, CTRL_BAR_INNER_RADIUS};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
@@ -117,7 +117,7 @@ pub fn choice_pill(
         .aria_toggled(active.into())
         .px(px(10.0))
         .py(px(4.0))
-        .rounded(px(9.0))
+        .rounded(px(CTRL_BAR_INNER_RADIUS))
         .cursor_pointer()
         .text_xs()
         .font_weight(if active {

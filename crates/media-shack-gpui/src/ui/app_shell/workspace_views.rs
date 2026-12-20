@@ -2067,62 +2067,27 @@ impl MediaShackApp {
                                     }),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .gap(px(3.0))
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(Palette::seg_track())
-                                    .border_1()
-                                    .border_color(Palette::border())
-                                    .child(
-                                        div()
-                                            .id("top8-by-size")
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if !by_bitrate {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_color(if !by_bitrate {
-                                                Palette::text()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.transcode.stats_top_by_bitrate = false;
-                                                cx.notify();
-                                            }))
-                                            .child("By Size"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("top8-by-br")
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .bg(if by_bitrate {
-                                                Palette::seg_active()
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_color(if by_bitrate {
-                                                Palette::text()
-                                            } else {
-                                                Palette::muted()
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.transcode.stats_top_by_bitrate = true;
-                                                cx.notify();
-                                            }))
-                                            .child("By Bitrate"),
-                                    ),
+                                seg_track()
+                                    .child(seg_option(
+                                        "top8-by-size",
+                                        "By Size",
+                                        !by_bitrate,
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.transcode.stats_top_by_bitrate = false;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(seg_option(
+                                        "top8-by-br",
+                                        "By Bitrate",
+                                        by_bitrate,
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.transcode.stats_top_by_bitrate = true;
+                                            cx.notify();
+                                        }),
+                                    )),
                             ),
                     )
                     .children(top_rows_data.into_iter().enumerate().map(

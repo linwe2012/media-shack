@@ -13,6 +13,7 @@
   import BatchResolveModal from './modals/BatchResolveModal.svelte';
   import SavePresetModal from './modals/SavePresetModal.svelte';
   import JobRecipeModal from './modals/JobRecipeModal.svelte';
+  import SegmentedControl from '../components/SegmentedControl.svelte';
   import { chromeState, dismissToast, setToastInteraction } from './chrome.svelte';
 
   const modal = $derived(chromeState.modal);
@@ -325,31 +326,19 @@
                 </label>
                 {#if rl.dontAskAgain}
                   <div class="replace-warn-scope-row">
-                    <div class="mode-switcher mode-switcher-sm" role="group" aria-label="Don't ask again duration">
-                      <button
-                        type="button"
-                        class="tab-mode-btn"
-                        class:active={rl.scope === "session"}
-                        aria-pressed={rl.scope === "session"}
-                        onclick={() => { rl.scope = "session"; }}
-                      >This session</button>
-                      <button
-                        type="button"
-                        class="tab-mode-btn"
-                        class:active={rl.scope === "forever"}
-                        aria-pressed={rl.scope === "forever"}
-                        onclick={() => { rl.scope = "forever"; }}
-                      >{rl.lockedPermanentDelete ? "Permanently" : "Forever"}</button>
-                      {#if rl.lockedPermanentDelete && rl.backupScopeKey}
-                        <button
-                          type="button"
-                          class="tab-mode-btn"
-                          class:active={rl.scope === "share"}
-                          aria-pressed={rl.scope === "share"}
-                          onclick={() => { rl.scope = "share"; }}
-                        >On this share</button>
-                      {/if}
-                    </div>
+                    <SegmentedControl
+                      size="sm"
+                      ariaLabel="Don't ask again duration"
+                      value={rl.scope}
+                      options={[
+                        { value: 'session', label: 'This session' },
+                        { value: 'forever', label: rl.lockedPermanentDelete ? 'Permanently' : 'Forever' },
+                        ...(rl.lockedPermanentDelete && rl.backupScopeKey
+                          ? [{ value: 'share' as const, label: 'On this share' }]
+                          : []),
+                      ]}
+                      onchange={(scope) => { rl.scope = scope; }}
+                    />
                     <span class="muted" style="font-size:11px;">You can turn this back on in Settings.</span>
                   </div>
                 {/if}

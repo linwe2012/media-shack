@@ -661,9 +661,9 @@
 
 .mode-switcher.mode-switcher-sm {
   height: 30px;
-  padding: 2px;
-  border-radius: 8px;
-  gap: 2px;
+  padding: var(--seg-pad, 2px);
+  border-radius: var(--seg-radius-outer, 8px);
+  gap: var(--seg-gap, 2px);
   box-sizing: border-box;
   align-items: stretch;
 }
@@ -671,7 +671,7 @@
 .mode-switcher.mode-switcher-sm .tab-mode-btn {
   height: 100%;
   padding: 0 9px;
-  border-radius: 6px;
+  border-radius: var(--seg-radius-inner, 6px);
   font-size: 11.5px;
 }
 

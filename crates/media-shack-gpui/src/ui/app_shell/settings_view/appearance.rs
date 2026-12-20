@@ -3,8 +3,9 @@ use crate::backend::AppUiSettings;
 use crate::mpv_player::MpvPlayer;
 use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{
-    modal_btn, render_toggle_pill, seg_option, seg_track_bar, segmented::seg_option_base,
+    modal_btn, render_toggle_pill, seg_option, seg_track_bar, seg_option_base,
     settings_status_pill, toggles::switch_row, SettingsPillTone, CTRL_H_MD, CTRL_RADIUS_MD,
+    CTRL_RADIUS_SM,
 };
 use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
@@ -251,7 +252,7 @@ impl SettingsView {
                                                             .flex()
                                                             .items_center()
                                                             .min_h(px(CTRL_H_MD))
-                                                            .gap(px(4.0))
+                                                            .gap(px(2.0))
                                                             .p(px(2.0))
                                                             .rounded(px(CTRL_RADIUS_MD))
                                                             .bg(Palette::seg_track())
@@ -271,7 +272,7 @@ impl SettingsView {
                                                                     .h(px(24.0))
                                                                     .border_1()
                                                                     .border_color(if on { Palette::text() } else { rgba(0x00000000) })
-                                                                    .rounded(px(5.0))
+                                                                    .rounded(px(CTRL_RADIUS_SM))
                                                                     .cursor_pointer()
                                                                     .flex()
                                                                     .items_center()

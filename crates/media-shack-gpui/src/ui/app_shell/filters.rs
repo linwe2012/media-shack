@@ -3006,31 +3006,12 @@ impl MediaShackApp {
                     .child(
                         toolbar_seg_group()
                             .child(
-                                div()
-                                    .id("exp-view-list")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(CTRL_BAR_INNER_HEIGHT))
-                                    .px(px(7.0))
-                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
-                                    .cursor_pointer()
-                                    .tooltip(shell_tooltip("List view"))
-                                    .bg(
-                                        if !self.transcode.stats_view_active
-                                            && self.transcode.view_display_mode == ViewDisplayMode::List
-                                        {
-                                            Palette::seg_active()
-                                        } else {
-                                            rgba(0x00000000)
-                                        },
-                                    )
-                                    .when(
-                                        self.transcode.stats_view_active
-                                            || self.transcode.view_display_mode != ViewDisplayMode::List,
-                                        |el| el.hover(|s| s.bg(Palette::hover_bg())),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                seg_option_base(
+                                    "exp-view-list",
+                                    !self.transcode.stats_view_active
+                                        && self.transcode.view_display_mode == ViewDisplayMode::List,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
                                         this.transcode.stats_view_active = false;
                                         this.transcode.view_display_mode = ViewDisplayMode::List;
                                         this.transcode.metric_bar_menu_open = false;
@@ -3038,45 +3019,31 @@ impl MediaShackApp {
                                         this.persist_ui_filters();
                                         this.ensure_posters_warmed_for_active_tab(cx);
                                         cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        IconName::List,
-                                        13.0,
-                                        if !self.transcode.stats_view_active
-                                            && self.transcode.view_display_mode == ViewDisplayMode::List
-                                        {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    )),
+                                    }),
+                                )
+                                .px(px(7.0))
+                                .aria_label("List view")
+                                .tooltip(shell_tooltip("List view"))
+                                .child(lucide_icon(
+                                    IconName::List,
+                                    13.0,
+                                    if !self.transcode.stats_view_active
+                                        && self.transcode.view_display_mode == ViewDisplayMode::List
+                                    {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    },
+                                )),
                             )
                             .child(
-                                div()
-                                    .id("exp-view-gallery")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h(px(CTRL_BAR_INNER_HEIGHT))
-                                    .px(px(7.0))
-                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
-                                    .cursor_pointer()
-                                    .tooltip(shell_tooltip("Gallery view"))
-                                    .bg(
-                                        if !self.transcode.stats_view_active
-                                            && self.transcode.view_display_mode == ViewDisplayMode::Gallery
-                                        {
-                                            Palette::seg_active()
-                                        } else {
-                                            rgba(0x00000000)
-                                        },
-                                    )
-                                    .when(
-                                        self.transcode.stats_view_active
-                                            || self.transcode.view_display_mode != ViewDisplayMode::Gallery,
-                                        |el| el.hover(|s| s.bg(Palette::hover_bg())),
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                seg_option_base(
+                                    "exp-view-gallery",
+                                    !self.transcode.stats_view_active
+                                        && self.transcode.view_display_mode
+                                            == ViewDisplayMode::Gallery,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
                                         this.transcode.stats_view_active = false;
                                         this.transcode.view_display_mode = ViewDisplayMode::Gallery;
                                         this.transcode.metric_bar_menu_open = false;
@@ -3084,68 +3051,51 @@ impl MediaShackApp {
                                         this.persist_ui_filters();
                                         this.ensure_posters_warmed_for_active_tab(cx);
                                         cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        IconName::LayoutGrid,
-                                        13.0,
-                                        if !self.transcode.stats_view_active
-                                            && self.transcode.view_display_mode == ViewDisplayMode::Gallery
-                                        {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("exp-view-stats")
-                                    .flex()
-                                    .items_center()
-                                    .h(px(CTRL_BAR_INNER_HEIGHT))
-                                    .gap(px(4.0))
-                                    .px(px(8.0))
-                                    .rounded(px(CTRL_BAR_INNER_RADIUS))
-                                    .cursor_pointer()
-                                    .tooltip(shell_tooltip("Graph & Stats"))
-                                    .text_xs()
-                                    .font_weight(if self.transcode.stats_view_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .bg(if self.transcode.stats_view_active {
-                                        Palette::seg_active()
-                                    } else {
-                                        rgba(0x00000000)
-                                    })
-                                    .text_color(if self.transcode.stats_view_active {
+                                    }),
+                                )
+                                .px(px(7.0))
+                                .aria_label("Gallery view")
+                                .tooltip(shell_tooltip("Gallery view"))
+                                .child(lucide_icon(
+                                    IconName::LayoutGrid,
+                                    13.0,
+                                    if !self.transcode.stats_view_active
+                                        && self.transcode.view_display_mode
+                                            == ViewDisplayMode::Gallery
+                                    {
                                         Palette::text()
                                     } else {
                                         Palette::muted()
-                                    })
-                                    .when(!self.transcode.stats_view_active, |el| {
-                                        el.hover(|s| {
-                                            s.bg(Palette::hover_bg()).text_color(Palette::text())
-                                        })
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    },
+                                )),
+                            )
+                            .child(
+                                seg_option_base(
+                                    "exp-view-stats",
+                                    self.transcode.stats_view_active,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
                                         this.transcode.stats_view_active = true;
                                         this.transcode.metric_bar_menu_open = false;
                                         this.transcode.columns_menu_open = false;
                                         this.persist_ui_filters();
                                         cx.notify();
-                                    }))
-                                    .child(lucide_icon(
-                                        IconName::ChartColumn,
-                                        12.0,
-                                        if self.transcode.stats_view_active {
-                                            Palette::text()
-                                        } else {
-                                            Palette::muted()
-                                        },
-                                    ))
-                                    .child("Stats & Graphs"),
+                                    }),
+                                )
+                                .gap(px(4.0))
+                                .px(px(8.0))
+                                .aria_label("Stats & Graphs")
+                                .tooltip(shell_tooltip("Graph & Stats"))
+                                .child(lucide_icon(
+                                    IconName::ChartColumn,
+                                    12.0,
+                                    if self.transcode.stats_view_active {
+                                        Palette::text()
+                                    } else {
+                                        Palette::muted()
+                                    },
+                                ))
+                                .child("Stats & Graphs"),
                             ),
                     )
                     .when(

@@ -1208,9 +1208,9 @@
 
 .action-bar .mode-switcher {
   height: 34px;
-  padding: 2px;
-  gap: 2px;
-  border-radius: 8px;
+  padding: var(--seg-pad, 2px);
+  gap: var(--seg-gap, 2px);
+  border-radius: var(--seg-radius-outer, 8px);
   box-sizing: border-box;
   align-items: stretch;
 }
@@ -1246,7 +1246,7 @@
   height: 100%;
   padding: 0 11px;
   gap: 6px;
-  border-radius: 6px;
+  border-radius: var(--seg-radius-inner, 6px);
   font-size: 12px;
   line-height: 1;
 }

@@ -859,11 +859,11 @@ body {
 .mode-switcher {
   display: inline-flex;
   align-items: center;
-  padding: 2px;
-  border-radius: 8px;
+  padding: var(--seg-pad, 2px);
+  border-radius: var(--seg-radius-outer, 8px);
   background: var(--surface-2);
   border: 1px solid var(--seg-track-border, var(--border));
-  gap: 2px;
+  gap: var(--seg-gap, 2px);
 }
 
 .tab-mode-btn {
@@ -871,7 +871,7 @@ body {
   align-items: center;
   gap: 6px;
   padding: 6px 11px;
-  border-radius: 6px;
+  border-radius: var(--seg-radius-inner, 6px);
   border: none;
   background: transparent;
   color: var(--muted);

@@ -1127,37 +1127,32 @@ impl MediaShackApp {
                             ))),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .p(px(3.0))
-                            .rounded(px(8.0))
-                            .bg(Palette::seg_track())
-                            .border_1()
-                            .border_color(Palette::border())
-                            .child(choice_pill(
+                        seg_track()
+                            .child(seg_option(
                                 "edit-subtool-merge",
                                 "Merge Clips",
                                 sub_tool == EditSubTool::Merge,
+                                false,
                                 cx.listener(|this, _, _, cx| {
                                     this.edit_ui.sub_tool = EditSubTool::Merge;
                                     cx.notify();
                                 }),
                             ))
-                            .child(choice_pill(
+                            .child(seg_option(
                                 "edit-subtool-rotate",
                                 "Rotate / Flip",
                                 sub_tool == EditSubTool::Rotate,
+                                false,
                                 cx.listener(|this, _, _, cx| {
                                     this.edit_ui.sub_tool = EditSubTool::Rotate;
                                     cx.notify();
                                 }),
                             ))
-                            .child(choice_pill(
+                            .child(seg_option(
                                 "edit-subtool-chapters",
                                 "Chapters",
                                 sub_tool == EditSubTool::Chapters,
+                                false,
                                 cx.listener(|this, _, _, cx| {
                                     this.edit_ui.sub_tool = EditSubTool::Chapters;
                                     if let Some(target) = this.effective_chapters_target() {
@@ -1173,10 +1168,11 @@ impl MediaShackApp {
                                     cx.notify();
                                 }),
                             ))
-                            .child(choice_pill(
+                            .child(seg_option(
                                 "edit-subtool-hls",
                                 "M3U8 Util",
                                 sub_tool == EditSubTool::Hls,
+                                false,
                                 cx.listener(|this, _, _, cx| {
                                     this.edit_ui.sub_tool = EditSubTool::Hls;
                                     cx.notify();

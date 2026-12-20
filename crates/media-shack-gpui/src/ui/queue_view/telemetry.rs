@@ -2,7 +2,9 @@ use super::helpers::*;
 use super::TelemetryChartMetric;
 use crate::models::{CleanupOutcome, JobProgressEvent, JobRecord, JobStatus, QueueTab};
 use crate::ui::app_shell::{encoding_progress_pct, format_bytes_pub, MediaShackApp};
-use crate::ui::components::{pill_badge, progress_bar, progress_track};
+use crate::ui::components::{
+    pill_badge, progress_bar, progress_track, CTRL_BAR_INNER_RADIUS, CTRL_BAR_RADIUS,
+};
 use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -1193,7 +1195,7 @@ impl MediaShackApp {
                                     .items_center()
                                     .gap(px(2.0))
                                     .p(px(2.0))
-                                    .rounded(px(6.0))
+                                    .rounded(px(CTRL_BAR_RADIUS))
                                     .bg(Palette::seg_track())
                                     .border_1()
                                     .border_color(Palette::border())
@@ -1203,7 +1205,7 @@ impl MediaShackApp {
                                             .id(SharedString::from(format!("qp-tel-m-{lbl}")))
                                             .px(px(7.0))
                                             .py(px(2.0))
-                                            .rounded(px(4.5))
+                                            .rounded(px(CTRL_BAR_INNER_RADIUS))
                                             .cursor_pointer()
                                             .text_size(px(10.5))
                                             .bg(if on {

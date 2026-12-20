@@ -21,6 +21,10 @@
   --ui-section: 11px;
   --ui-prose-leading: 1.65;
   --ui-features: "cv02", "cv03", "cv04", "cv11", "ss01";
+  --seg-radius-outer: 8px;
+  --seg-radius-inner: 6px;
+  --seg-pad: 2px;
+  --seg-gap: 2px;
   color-scheme: light dark;
   --bg: #f6f7f9;
   --surface: #ffffff;

@@ -1448,7 +1448,7 @@
   gap: 5px;
   height: 28px;
   padding: 0 10px;
-  border-radius: 7px;
+  border-radius: var(--seg-radius-inner, 6px);
   font-size: 12px;
   font-weight: 500;
   color: var(--muted);
@@ -1492,9 +1492,9 @@
 .qp-actionable-seg {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 8px;
+  gap: var(--seg-gap, 2px);
+  padding: var(--seg-pad, 2px);
+  border-radius: var(--seg-radius-outer, 8px);
   background: var(--surface-1, var(--surface));
   border: 1px solid var(--border);
 }
@@ -1507,7 +1507,7 @@
   gap: 5px;
   height: 24px;
   padding: 0 9px;
-  border-radius: 6px;
+  border-radius: var(--seg-radius-inner, 6px);
   font-size: 12px;
   font-weight: 500;
   color: var(--muted);

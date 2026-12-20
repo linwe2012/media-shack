@@ -1,5 +1,6 @@
 <script lang="ts">
   import ReviewPages from "../../components/ReviewPages.svelte";
+  import SegmentedControl from "../../components/SegmentedControl.svelte";
   import { MODES, type WorkspaceMode } from "../modes";
   import type { ForwardModalState } from "../chrome.svelte";
 
@@ -122,18 +123,18 @@
       </div>
       <div class="field-block">
         <span class="field-label">Action Mode</span>
-        <div class="mode-switcher" style="width:100%;display:grid;grid-template-columns:repeat(5,1fr);">
-          {#each (["explore", "encode", "edit", "organize", "repair"] as const) as m (m)}
-            <button
-              type="button"
-              disabled={model.submitting}
-              class="tab-mode-btn"
-              class:active={model.selectedNewMode === m}
-              style="justify-content:center;"
-              onclick={() => selectMode(m)}
-            >{MODES[m].label}</button>
-          {/each}
-        </div>
+        <SegmentedControl
+          variant="grid"
+          columns={5}
+          ariaLabel="Action Mode"
+          value={model.selectedNewMode}
+          options={(["explore", "encode", "edit", "organize", "repair"] as const).map((m) => ({
+            value: m,
+            label: MODES[m].label,
+            disabled: model.submitting,
+          }))}
+          onchange={(m) => selectMode(m)}
+        />
       </div>
     </div>
   {/if}

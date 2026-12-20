@@ -72,9 +72,9 @@ impl MediaShackApp {
                 .aria_selected(selected)
                 .tooltip(shell_tooltip(mode_full_label(mode)))
                 .gap(px(5.0))
-                .h(px(28.0))
+                .h(px(CTRL_H_MD - 2.0))
                 .px(px(if compact { 7.0 } else { 9.0 }))
-                .rounded(px(6.0))
+                .rounded(px(CTRL_BAR_INNER_RADIUS))
                 .when(high_contrast, |el| {
                     el.bg(Palette::accent()).text_color(Palette::accent_fg())
                 })

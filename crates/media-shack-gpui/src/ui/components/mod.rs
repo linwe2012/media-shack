@@ -27,8 +27,8 @@ pub use menus::{
 pub use motion::play_pause_icon;
 pub use progress::{progress_bar, progress_track};
 pub use segmented::{
-    seg_grid_row, seg_option, seg_track, seg_track_bar, seg_track_grid, sidebar_seg_pair,
-    toolbar_seg_group,
+    seg_grid_row, seg_option, seg_option_base, seg_track, seg_track_bar, seg_track_grid,
+    sidebar_seg_pair, toolbar_seg_group,
 };
 pub use surfaces::{
     dismissible_pill, metric_pill, modal_backdrop, modal_scroll_region, pill_badge,

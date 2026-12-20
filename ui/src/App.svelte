@@ -625,35 +625,33 @@
             {#if encodeStrip && encodeStrip.subView !== 'stats'}
               <div id="encode-strip-bar" class="encode-strip-bar" role="region" aria-label="Videos and Queue Switcher">
                 <div class="encode-strip-left">
-                  <div class="mode-switcher encode-strip-seg" role="tablist" aria-label="Transcode view">
-                    <button
-                      id="btn-strip-videos"
-                      type="button"
-                      role="tab"
-                      aria-selected={encodeStrip.subView === 'list'}
-                      class="tab-mode-btn"
-                      class:active={encodeStrip.subView === 'list'}
-                      onclick={encodeStrip.selectVideos}
-                    >
-                      <span>Videos</span>
-                      <span class="encode-strip-cnt tabular-nums">{encodeStrip.videosCount.toLocaleString()}</span>
-                    </button>
-                    <button
-                      id="btn-strip-queue"
-                      type="button"
-                      role="tab"
-                      aria-selected={encodeStrip.subView === 'queue'}
-                      class="tab-mode-btn"
-                      class:active={encodeStrip.subView === 'queue'}
-                      onclick={encodeStrip.selectQueue}
-                    >
-                      {#if encodeStrip.isRunning || encodeStrip.activeCount > 0}
-                        <span class="encode-strip-dot" aria-hidden="true"></span>
+                  <SegmentedControl
+                    className="encode-strip-seg"
+                    role="tablist"
+                    ariaLabel="Transcode view"
+                    value={encodeStrip.subView}
+                    options={[
+                      { id: 'btn-strip-videos', value: 'list', label: 'Videos' },
+                      { id: 'btn-strip-queue', value: 'queue', label: 'Queue' },
+                    ]}
+                    onchange={(v) => {
+                      if (v === 'list') encodeStrip.selectVideos();
+                      else encodeStrip.selectQueue();
+                    }}
+                  >
+                    {#snippet content(opt)}
+                      {#if opt.value === 'list'}
+                        <span>Videos</span>
+                        <span class="encode-strip-cnt tabular-nums">{encodeStrip.videosCount.toLocaleString()}</span>
+                      {:else}
+                        {#if encodeStrip.isRunning || encodeStrip.activeCount > 0}
+                          <span class="encode-strip-dot" aria-hidden="true"></span>
+                        {/if}
+                        <span>Queue</span>
+                        <span class="encode-strip-cnt is-queue tabular-nums" class:has-items={encodeStrip.queueCount > 0}>{encodeStrip.queueCount.toLocaleString()}</span>
                       {/if}
-                      <span>Queue</span>
-                      <span class="encode-strip-cnt is-queue tabular-nums" class:has-items={encodeStrip.queueCount > 0}>{encodeStrip.queueCount.toLocaleString()}</span>
-                    </button>
-                  </div>
+                    {/snippet}
+                  </SegmentedControl>
                 </div>
 
                 {#if encodeStrip.queueCount > 0}

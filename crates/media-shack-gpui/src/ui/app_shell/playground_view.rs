@@ -2624,62 +2624,30 @@ impl MediaShackApp {
                                     .gap(px(8.0))
                                     .child(
                                         toolbar_seg_group()
-                                            .child(
-                                                div()
-                                                    .id("pg-mode-presets")
-                                                    .debug_selector(|| "pg-mode-presets".into())
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(if pg.run_mode == PlaygroundRunMode::Presets {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if pg.run_mode == PlaygroundRunMode::Presets {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.playground_ui.run_mode =
-                                                            PlaygroundRunMode::Presets;
-                                                        this.playground_save_config();
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Presets Shootout"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("pg-mode-matrix")
-                                                    .debug_selector(|| "pg-mode-matrix".into())
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(5.0))
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(if pg.run_mode == PlaygroundRunMode::Matrix {
-                                                        Palette::seg_active()
-                                                    } else {
-                                                        rgba(0x00000000)
-                                                    })
-                                                    .text_color(if pg.run_mode == PlaygroundRunMode::Matrix {
-                                                        Palette::text()
-                                                    } else {
-                                                        Palette::muted()
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.playground_ui.run_mode =
-                                                            PlaygroundRunMode::Matrix;
-                                                        this.playground_save_config();
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Parameterize"),
-                                            ),
+                                            .child(seg_option(
+                                                "pg-mode-presets",
+                                                "Presets Shootout",
+                                                pg.run_mode == PlaygroundRunMode::Presets,
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.playground_ui.run_mode =
+                                                        PlaygroundRunMode::Presets;
+                                                    this.playground_save_config();
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(seg_option(
+                                                "pg-mode-matrix",
+                                                "Parameterize",
+                                                pg.run_mode == PlaygroundRunMode::Matrix,
+                                                false,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.playground_ui.run_mode =
+                                                        PlaygroundRunMode::Matrix;
+                                                    this.playground_save_config();
+                                                    cx.notify();
+                                                }),
+                                            )),
                                     )
                                     .child(
                                         div()

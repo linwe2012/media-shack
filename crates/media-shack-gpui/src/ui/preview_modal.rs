@@ -4,7 +4,8 @@ use crate::db::JobRowSummary;
 use crate::models::{JobRecord, JobStatus, SamplePreviewState};
 use crate::mpv_player::{composite_wipe_bgra, DeltaVizMode};
 use crate::ui::components::{
-    lucide_icon, metric_pill, modal_backdrop, modal_btn, sidebar_seg_pair, toolbar_seg_group,
+    lucide_icon, metric_pill, modal_backdrop, modal_btn, seg_option, sidebar_seg_pair,
+    toolbar_seg_group,
 };
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -1826,50 +1827,55 @@ impl MediaShackApp {
                                 .gap(px(6.0))
                                 .child(
                                     toolbar_seg_group()
-                                        .child(modal_btn(
+                                        .child(seg_option(
                                             "cmp-layout-split",
                                             "Split",
                                             cs.expanded_pane == CompareExpandedPane::Split,
+                                            false,
                                             cx.listener(|this, _, _, cx| {
                                                 this.preview.compare_state.expanded_pane =
                                                     CompareExpandedPane::Split;
                                                 cx.notify();
                                             }),
                                         ))
-                                        .child(modal_btn(
+                                        .child(seg_option(
                                             "cmp-layout-sbs",
                                             "Side-by-Side",
                                             cs.expanded_pane == CompareExpandedPane::SideBySide,
+                                            false,
                                             cx.listener(|this, _, _, cx| {
                                                 this.preview.compare_state.expanded_pane =
                                                     CompareExpandedPane::SideBySide;
                                                 cx.notify();
                                             }),
                                         ))
-                                        .child(modal_btn(
+                                        .child(seg_option(
                                             "cmp-layout-wipe",
                                             "Wipe",
                                             cs.expanded_pane == CompareExpandedPane::Wipe,
+                                            false,
                                             cx.listener(|this, _, _, cx| {
                                                 this.preview.compare_state.expanded_pane =
                                                     CompareExpandedPane::Wipe;
                                                 cx.notify();
                                             }),
                                         ))
-                                        .child(modal_btn(
+                                        .child(seg_option(
                                             "cmp-layout-orig",
                                             "Orig",
                                             cs.expanded_pane == CompareExpandedPane::Original,
+                                            false,
                                             cx.listener(|this, _, _, cx| {
                                                 this.preview.compare_state.expanded_pane =
                                                     CompareExpandedPane::Original;
                                                 cx.notify();
                                             }),
                                         ))
-                                        .child(modal_btn(
+                                        .child(seg_option(
                                             "cmp-layout-enc",
                                             "Enc",
                                             cs.expanded_pane == CompareExpandedPane::Encoded,
+                                            false,
                                             cx.listener(|this, _, _, cx| {
                                                 this.preview.compare_state.expanded_pane =
                                                     CompareExpandedPane::Encoded;
@@ -1877,10 +1883,11 @@ impl MediaShackApp {
                                             }),
                                         ))
                                         .when(cs.show_delta, |g| {
-                                            g.child(modal_btn(
+                                            g.child(seg_option(
                                                 "cmp-layout-delta",
                                                 "Delta",
                                                 cs.expanded_pane == CompareExpandedPane::Delta,
+                                                false,
                                                 cx.listener(|this, _, _, cx| {
                                                     this.preview.compare_state.expanded_pane =
                                                         CompareExpandedPane::Delta;
