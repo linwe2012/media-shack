@@ -447,14 +447,14 @@ impl Render for MediaSlider {
 mod tests {
     use super::*;
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn linear_scale_round_trip() {
         let markers = [40.0, 60.0, 80.0, 100.0];
         assert!((map_value_to_ratio(SliderScale::Linear, 0.0, 100.0, &markers, 40.0) - 0.4).abs() < 1e-5);
         assert!((map_ratio_to_value(SliderScale::Linear, 0.0, 100.0, 1.0, &markers, 0.6) - 60.0).abs() < 1e-5);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn piecewise_scale_spaces_fgs_stops_evenly() {
         let markers = [0.0, 4.0, 8.0, 15.0, 25.0, 40.0];
         // Stops are [0, 4, 8, 15, 25, 40, 50] => 6 equal segments
@@ -481,7 +481,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn piecewise_scale_interpolates_mid_segment() {
         let markers = [0.0, 4.0, 8.0, 15.0, 25.0, 40.0];
         // Halfway between 15 (seg 3) and 25 (seg 4) is 20 => ratio = 3.5 / 6.0
