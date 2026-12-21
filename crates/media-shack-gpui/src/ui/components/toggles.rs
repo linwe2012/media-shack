@@ -252,16 +252,13 @@ pub fn sidebar_multi_select_row(
         .px(px(10.0))
         .py(px(7.0))
         .rounded(px(7.0))
-        .border_1()
         .bg(if active {
             Palette::accent_soft()
         } else {
             rgba(0x00000000)
         })
-        .border_color(if active {
-            Palette::accent_border()
-        } else {
-            rgba(0x00000000)
+        .when(active && Palette::is_high_contrast(), |el| {
+            el.border_1().border_color(Palette::accent_border())
         })
         .when(!active, |d| d.hover(|s| s.bg(Palette::hover_bg())))
         .on_click(on_click)
@@ -349,16 +346,13 @@ pub fn sidebar_multi_select_chip(
         .px(px(8.0))
         .py(px(5.0))
         .rounded(px(6.0))
-        .border_1()
         .bg(if active {
             Palette::accent_soft()
         } else {
             rgba(0x00000000)
         })
-        .border_color(if active {
-            Palette::accent_border()
-        } else {
-            rgba(0x00000000)
+        .when(active && Palette::is_high_contrast(), |el| {
+            el.border_1().border_color(Palette::accent_border())
         })
         .when(!active, |d| d.hover(|s| s.bg(Palette::hover_bg())))
         .on_click(on_click)

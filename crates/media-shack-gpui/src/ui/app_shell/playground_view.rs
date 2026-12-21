@@ -3049,7 +3049,11 @@ impl MediaShackApp {
                             .rounded(px(4.0))
                             .border_1()
                             .border_color(if active {
-                                Palette::accent()
+                                if Palette::is_high_contrast() {
+                                    Palette::border_strong()
+                                } else {
+                                    rgba(0x00000000)
+                                }
                             } else {
                                 Palette::border()
                             })

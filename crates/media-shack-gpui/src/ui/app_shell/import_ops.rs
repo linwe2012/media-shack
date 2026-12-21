@@ -653,6 +653,20 @@ impl MediaShackApp {
                             .when(is_done, |el| {
                                 el.child(lucide_icon(IconName::Check, 10.5, Palette::ok()))
                             })
+                            .when(is_active, |el| {
+                                el.child(
+                                    lucide_icon(IconName::RefreshCw, 10.5, Palette::accent_text())
+                                        .with_animation(
+                                            SharedString::from(format!("import-step-spin-{idx}")),
+                                            Animation::new(Duration::from_millis(900)).repeat(),
+                                            |icon, delta| {
+                                                icon.rotate(radians(
+                                                    delta * std::f32::consts::TAU,
+                                                ))
+                                            },
+                                        ),
+                                )
+                            })
                             .child(label)
                     })),
             )

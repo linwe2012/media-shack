@@ -10,6 +10,12 @@ Unified, composable UI primitive specification shared across **Tauri (Svelte 5 +
    - **`md`** (default): `30px` height, `8px` border-radius (`CTRL_H_MD` / `CTRL_RADIUS_MD`)
    - **`lg`**: `34px` height, `8px` border-radius (`CTRL_H_LG` / `CTRL_RADIUS_MD`)
 3. **Layout & icon parity, independent palettes**: Tauri and GPUI share identical geometry, component structure, and Lucide icons while keeping each app's native theme tokens.
+4. **Border Rule — Containment & Contrast (One Border Per Visual Boundary)**:
+   A control gets a `1px` border **only** when it sits directly on a surface *and* its fill alone doesn't strongly separate it from that surface:
+   - **Tier 1 — Solid, high-contrast fills → No border**: `Primary` (`Start`), `Danger`, `Warn`. Their opaque fill already defines a sharp silhouette; adding a border creates visual noise and double-alpha rings when disabled.
+   - **Tier 2 — Nested items inside an already-bordered container → No border (never double-border)**: Active segments inside tracked segmented controls (`Queue Setup | Preview`, `Videos | Queue`, `list | grid | chart`, search-bar mode toggles `Name | Path | .*`), active rows/chips inside `sidebar_multi_select_stack` / `sidebar_multi_select_row_group`. The outer container owns the border; the selected inner item uses fill elevation alone.
+   - **Tier 3 — Standalone neutral or faint-tint controls on a surface → `1px` border**: Neutral surface buttons (`Add Files | Folder`, `Filters ▾`, `Columns ▾`, `Actions ▾`, `← Back`, `Secondary` / `.btn-secondary`), outlined buttons (`.btn-danger-outline`), outer segmented tracks, boxed inputs, cards/popovers, and standalone bare faint-tint pills sitting directly on a surface with no outer track (e.g., the top **Workspace Mode Rail** `Explore / Transcode / Playground / Edit / Organize / Repair`, active standalone `AccentSoft` / `DangerSoft` buttons, and active standalone filter/preset/Settings jump chips).
+   - **High Contrast accessibility**: `data-theme="high-contrast"` / `Palette::is_high_contrast()` keeps crisp borders everywhere for WCAG AAA separation.
 
 ---
 

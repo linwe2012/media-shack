@@ -1221,7 +1221,7 @@
 
 .action-bar .btn-primary {
   background-clip: border-box;
-  border-color: var(--accent-solid);
+  border-color: transparent;
 }
 
 .action-bar .btn.primary-cta-btn {

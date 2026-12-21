@@ -3,12 +3,12 @@ use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-/// Toolbar-height segmented group track (`CTRL_BAR_HEIGHT = 30px`).
+/// Toolbar-height segmented group track (`32px` outer = `26px` inner chip + `2px` padding + `1px` border).
 pub fn toolbar_seg_group() -> Div {
     div()
         .flex()
         .items_center()
-        .h(px(CTRL_BAR_HEIGHT))
+        .h(px(CTRL_BAR_HEIGHT + 2.0))
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(CTRL_BAR_RADIUS))
@@ -17,12 +17,12 @@ pub fn toolbar_seg_group() -> Div {
         .border_color(Palette::border())
 }
 
-/// Compact single-row segmented track container matching `CTRL_BAR_HEIGHT` (30px).
+/// Compact single-row segmented track container (`32px` min height for `26px` inner chips).
 pub fn seg_track() -> Div {
     div()
         .flex()
         .items_center()
-        .min_h(px(CTRL_BAR_HEIGHT))
+        .min_h(px(CTRL_BAR_HEIGHT + 2.0))
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(CTRL_BAR_RADIUS))
@@ -31,13 +31,13 @@ pub fn seg_track() -> Div {
         .border_color(Palette::border())
 }
 
-/// Horizontal Settings-style wrapping segmented track matching `CTRL_BAR_HEIGHT` (30px) when single-row.
+/// Horizontal Settings-style wrapping segmented track (`32px` when single-row).
 pub fn seg_track_bar() -> Div {
     div()
         .flex()
         .items_center()
         .flex_wrap()
-        .min_h(px(CTRL_BAR_HEIGHT))
+        .min_h(px(CTRL_BAR_HEIGHT + 2.0))
         .gap(px(2.0))
         .p(px(2.0))
         .rounded(px(CTRL_BAR_RADIUS))
@@ -117,12 +117,6 @@ pub fn seg_option_base(
         })
         .bg(if active {
             Palette::seg_active()
-        } else {
-            rgba(0x00000000)
-        })
-        .border_1()
-        .border_color(if active {
-            Palette::seg_active_border()
         } else {
             rgba(0x00000000)
         })

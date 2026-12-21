@@ -894,8 +894,9 @@ impl MediaShackApp {
                                             .px(px(11.0))
                                             .rounded(px(8.0))
                                             .bg(Palette::accent())
-                                            .border_1()
-                                            .border_color(Palette::accent())
+                                            .when(Palette::is_high_contrast(), |d| {
+                                                d.border_1().border_color(Palette::border_strong())
+                                            })
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(Palette::accent_fg())
@@ -919,8 +920,9 @@ impl MediaShackApp {
                                         .px(px(11.0))
                                         .rounded(px(8.0))
                                         .bg(Palette::accent())
-                                        .border_1()
-                                        .border_color(Palette::accent())
+                                        .when(Palette::is_high_contrast(), |d| {
+                                            d.border_1().border_color(Palette::border_strong())
+                                        })
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(Palette::accent_fg())

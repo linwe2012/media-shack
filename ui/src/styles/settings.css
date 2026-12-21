@@ -762,7 +762,7 @@ input[type="range"]:not(.lp-scrub-input):focus-visible::-webkit-slider-thumb {
   background: var(--seg-active-bg);
   color: var(--text);
   font-weight: 600;
-  box-shadow: inset 0 0 0 1px var(--seg-active-border), var(--seg-active-shadow);
+  box-shadow: var(--seg-active-shadow);
 }
 
 /* One small color cue on the selected mode, never six competing fills. */

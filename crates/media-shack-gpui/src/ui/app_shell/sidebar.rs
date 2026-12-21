@@ -46,7 +46,8 @@ impl MediaShackApp {
             .border_color(Palette::border())
             .child(
                 div()
-                    .p(px(10.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
                     .border_b_1()
                     .border_color(Palette::border())
                     .child(sidebar_seg_pair(

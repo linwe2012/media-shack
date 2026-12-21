@@ -125,9 +125,9 @@ pub fn dismissible_pill(
         .px(px(9.0))
         .py(px(3.0))
         .rounded_full()
+        .bg(bg)
         .border_1()
         .border_color(Palette::accent_border())
-        .bg(bg)
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
@@ -143,6 +143,8 @@ pub fn metric_pill(label: impl Into<SharedString>) -> impl IntoElement {
         .py(px(3.0))
         .rounded_full()
         .bg(Palette::accent_soft())
+        .border_1()
+        .border_color(Palette::accent_border())
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(Palette::accent_text())
@@ -165,7 +167,7 @@ pub fn status_badge(label: impl Into<SharedString>, ok: bool) -> Div {
         })
         .border_1()
         .border_color(if ok {
-            rgba(0x00000000)
+            Palette::ok().opacity(0.35)
         } else {
             Palette::border()
         })
@@ -195,14 +197,10 @@ pub enum BadgeSize {
 pub fn ui_badge(label: impl Into<SharedString>, tone: BadgeTone, size: BadgeSize) -> Div {
     let (bg, border, fg) = match tone {
         BadgeTone::Neutral => (Palette::seg_track(), Palette::border(), Palette::muted()),
-        BadgeTone::Accent => (
-            Palette::accent_soft(),
-            Palette::accent_border(),
-            Palette::accent_text(),
-        ),
-        BadgeTone::Ok => (Palette::ok_soft(), rgba(0x00000000), Palette::ok()),
-        BadgeTone::Warn => (Palette::warn_soft(), rgba(0x00000000), Palette::warn()),
-        BadgeTone::Danger => (Palette::danger_soft(), rgba(0x00000000), Palette::danger()),
+        BadgeTone::Accent => (Palette::accent_soft(), Palette::accent_border(), Palette::accent_text()),
+        BadgeTone::Ok => (Palette::ok_soft(), Palette::ok().opacity(0.35), Palette::ok()),
+        BadgeTone::Warn => (Palette::warn_soft(), Palette::warn().opacity(0.35), Palette::warn()),
+        BadgeTone::Danger => (Palette::danger_soft(), Palette::danger().opacity(0.35), Palette::danger()),
     };
     let (pad_x, pad_y, font_sz) = match size {
         BadgeSize::Sm => (6.0, 1.5, 10.5),

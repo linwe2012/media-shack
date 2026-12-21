@@ -1,6 +1,7 @@
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 /// Unified control height scale — all interactive controls (buttons, segmented tracks,
@@ -13,7 +14,7 @@ pub const CTRL_RADIUS_MD: f32 = 8.0;
 
 pub const CTRL_BAR_HEIGHT: f32 = CTRL_H_MD;
 pub const CTRL_BAR_RADIUS: f32 = CTRL_RADIUS_MD;
-pub const CTRL_BAR_INNER_HEIGHT: f32 = CTRL_H_SM;
+pub const CTRL_BAR_INNER_HEIGHT: f32 = 26.0;
 pub const CTRL_BAR_INNER_RADIUS: f32 = CTRL_RADIUS_SM;
 
 pub fn lucide_icon(name: IconName, sz: f32, color: Rgba) -> Icon {
@@ -45,7 +46,7 @@ pub fn toolbar_control_btn(id: impl Into<ElementId>, active: bool) -> Stateful<D
         })
         .hover(move |s| {
             if active {
-                s.border_color(Palette::accent())
+                s.bg(Palette::accent().opacity(0.20))
             } else {
                 s.bg(Palette::surface_elevated_hover())
                     .border_color(Palette::border_strong())
@@ -182,6 +183,10 @@ pub fn ui_button_with_icon(
     let id = id.into();
     let label: SharedString = label.into();
     let (bg, border, fg, hover_bg, hover_border) = button_palette(variant);
+    let has_border = matches!(
+        variant,
+        ButtonVariant::Secondary | ButtonVariant::AccentSoft | ButtonVariant::DangerSoft
+    ) || (Palette::is_high_contrast() && variant != ButtonVariant::Ghost);
     let weight = match variant {
         ButtonVariant::Primary | ButtonVariant::Danger | ButtonVariant::Warn => {
             FontWeight::SEMIBOLD
@@ -214,8 +219,7 @@ pub fn ui_button_with_icon(
         .text_xs()
         .font_weight(weight)
         .bg(bg)
-        .border_1()
-        .border_color(border)
+        .when(has_border, |el| el.border_1().border_color(border))
         .text_color(fg);
     if let Some(icon_name) = icon {
         let icon_color = if variant == ButtonVariant::Secondary && size == ButtonSize::Sm {
@@ -234,7 +238,13 @@ pub fn ui_button_with_icon(
     }
     let interactive = button
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .hover(move |s| {
+            if has_border {
+                s.bg(hover_bg).border_color(hover_border)
+            } else {
+                s.bg(hover_bg)
+            }
+        })
         .on_click(on_click);
     super::motion::PressFeedback(id, interactive).into_any_element()
 }
@@ -262,6 +272,10 @@ pub fn ui_icon_button(
     let id = id.into();
     let aria_label: SharedString = aria_label.into();
     let (bg, border, fg, hover_bg, hover_border) = button_palette(variant);
+    let has_border = matches!(
+        variant,
+        ButtonVariant::Secondary | ButtonVariant::AccentSoft | ButtonVariant::DangerSoft
+    ) || (Palette::is_high_contrast() && variant != ButtonVariant::Ghost);
     let interactive = div()
         .id(id.clone())
         .debug_selector(|| id.to_string())
@@ -275,11 +289,16 @@ pub fn ui_icon_button(
         .h(px(size.height()))
         .rounded(px(size.radius()))
         .bg(bg)
-        .border_1()
-        .border_color(border)
+        .when(has_border, |el| el.border_1().border_color(border))
         .text_color(fg)
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .hover(move |s| {
+            if has_border {
+                s.bg(hover_bg).border_color(hover_border)
+            } else {
+                s.bg(hover_bg)
+            }
+        })
         .on_click(on_click)
         .child(lucide_icon(icon, size.icon_size(), fg));
     super::motion::PressFeedback(id, interactive).into_any_element()
@@ -418,7 +437,8 @@ pub fn add_media_segmented_group(
                 .border_color(Palette::border())
                 .text_xs()
                 .text_color(Palette::text())
-                .hover(|s| s.bg(Palette::seg_active()))
+                .cursor_pointer()
+                .hover(|s| s.bg(Palette::surface_elevated_hover()))
                 .on_click(on_add_files)
                 .child(lucide_icon(IconName::Plus, icon_sz, Palette::text()))
                 .child("Files"),
@@ -435,7 +455,8 @@ pub fn add_media_segmented_group(
                 .px(px(pad_x))
                 .text_xs()
                 .text_color(Palette::text())
-                .hover(|s| s.bg(Palette::seg_active()))
+                .cursor_pointer()
+                .hover(|s| s.bg(Palette::surface_elevated_hover()))
                 .on_click(on_add_folder)
                 .child(lucide_icon(IconName::FolderOpen, icon_sz, Palette::text()))
                 .child("Folder"),

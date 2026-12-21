@@ -5806,7 +5806,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack"
-version = "0.6.74"
+version = "0.6.83"
 dependencies = [
  "blake3",
  "chrono",
@@ -5829,7 +5829,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack-core"
-version = "0.6.74"
+version = "0.6.83"
 dependencies = [
  "blake3",
  "chrono",
@@ -5856,7 +5856,7 @@ dependencies = [
 
 [[package]]
 name = "media-shack-gpui"
-version = "0.6.74"
+version = "0.6.83"
 dependencies = [
  "chrono",
  "gpui-kit",
