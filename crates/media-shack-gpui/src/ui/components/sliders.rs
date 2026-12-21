@@ -39,7 +39,7 @@ pub fn slider_value_pill(
                 .h(px(CTRL_H_SM))
                 .px(px(8.0))
                 .rounded(px(CTRL_RADIUS_SM))
-                .bg(Palette::bg())
+                .bg(Palette::canvas())
                 .border_1()
                 .border_color(Palette::border())
                 .text_xs()
@@ -98,12 +98,12 @@ pub fn slider_marker_row(
                 .border_color(if active {
                     Palette::border_strong()
                 } else {
-                    gpui::transparent_black()
+                    rgba(0x00000000)
                 })
                 .bg(if active {
                     Palette::surface_elevated()
                 } else {
-                    gpui::transparent_black()
+                    rgba(0x00000000)
                 })
                 .text_size(px(11.0))
                 .font_weight(if active {
@@ -161,12 +161,12 @@ pub fn slider_marker_row(
                         .border_color(if active {
                             Palette::border_strong()
                         } else {
-                            gpui::transparent_black()
+                            rgba(0x00000000)
                         })
                         .bg(if active {
                             Palette::surface_elevated()
                         } else {
-                            gpui::transparent_black()
+                            rgba(0x00000000)
                         })
                         .text_size(px(10.5))
                         .font_weight(if active {

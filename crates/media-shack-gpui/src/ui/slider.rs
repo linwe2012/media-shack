@@ -386,10 +386,10 @@ impl Render for MediaSlider {
             )
             // Subtle detent dots centered along the track at each marker stop
             .children(marker_dots.into_iter().map(|(m_ratio, is_filled)| {
-                let dot_color = if is_filled {
+                let dot_color: Hsla = if is_filled {
                     gpui::white().opacity(0.72)
                 } else {
-                    muted.opacity(0.55)
+                    muted.opacity(0.55).into()
                 };
                 if has_bounds {
                     let dot_left = thumb_r + m_ratio * usable_w - dot_r;
