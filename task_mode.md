@@ -50,7 +50,7 @@ Media Shack is a single Cargo workspace monorepo (`Cargo.toml` and `rust-toolcha
 
 Sandboxed agents run host commands (`cargo`, `npm`, `git`, `gh`, `dev-app`, and project scripts under `scripts/`) and releases via `.dev-executor/` (full allowlists, `.dev-executor.toml` config, `-A/--allow-all`, and flags live in [../dev-executor/README.md](../dev-executor/README.md)):
 
-1. **Check liveness**: Verify `.dev-executor/heartbeat` is within ~10s (otherwise ask the user to run `./scripts/dev-executor.sh -a`, or `-aA` to allow all commands).
+1. **Check liveness**: Verify `.dev-executor/capabilities` exists and `.dev-executor/state` is not `stopped`, then confirm a submitted request writes `.dev-executor/responses/<id>.state` (otherwise ask the user to run `./scripts/dev-executor.sh -a`, or `-aA` to allow all commands).
 2. **Pick one of the four queues**:
    - **`.dev-executor/releases/<id>.toml`** — dedicated **TOML release queue** (CI-gated, auto-compacting, supports `fix_ci = true` / `expedite = true` preemption). Always use this for releases; `CMD=release` in `requests/` is rejected.
    - **`.dev-executor/readonly/<id>.req`** — concurrent read-only checks (`gh run list/view`, `git status/log/diff`, `df/du/ls`), runs in parallel with builds/releases.
