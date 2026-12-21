@@ -115,6 +115,41 @@
   border-color: transparent;
 }
 
+.btn.btn-row-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.btn.btn-row-ghost:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  border-color: transparent;
+  color: var(--text);
+}
+
+.btn.btn-stop-quiet {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted);
+}
+
+.btn.btn-stop-quiet:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  border-color: transparent;
+  color: var(--err);
+}
+
+.btn.btn-row-soft {
+  background: var(--surface-3, var(--surface-2));
+  border-color: transparent;
+  color: var(--text);
+}
+
+.btn.btn-row-soft:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 14%, var(--surface-3, var(--surface-2)));
+  border-color: transparent;
+}
+
 .btn.btn-accent-soft {
   background: var(--accent-soft, color-mix(in srgb, var(--accent-solid, var(--accent)) 14%, transparent));
   border-color: var(--accent-border, var(--accent));

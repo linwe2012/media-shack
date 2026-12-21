@@ -15,13 +15,15 @@ Unified, composable UI primitive specification shared across **Tauri (Svelte 5 +
    - **Tier 1 — Solid, high-contrast fills → No border**: `Primary` (`Start`), `Danger`, `Warn`. Their opaque fill already defines a sharp silhouette; adding a border creates visual noise and double-alpha rings when disabled.
    - **Tier 2 — Nested items inside an already-bordered container → No border (never double-border)**: Active segments inside tracked segmented controls (`Queue Setup | Preview`, `Videos | Queue`, `list | grid | chart`, search-bar mode toggles `Name | Path | .*`), active rows/chips inside `sidebar_multi_select_stack` / `sidebar_multi_select_row_group`. The outer container owns the border; the selected inner item uses fill elevation alone.
    - **Tier 3 — Standalone neutral or faint-tint controls on a surface → `1px` border**: Neutral surface buttons (`Add Files | Folder`, `Filters ▾`, `Columns ▾`, `Actions ▾`, `← Back`, `Secondary` / `.btn-secondary`), outlined buttons (`.btn-danger-outline`), outer segmented tracks, boxed inputs, cards/popovers, and standalone bare faint-tint pills sitting directly on a surface with no outer track (e.g., the top **Workspace Mode Rail** `Explore / Transcode / Playground / Edit / Organize / Repair`, active standalone `AccentSoft` / `DangerSoft` buttons, and active standalone filter/preset/Settings jump chips).
+   - **Table Row Utility Actions (`Delta`, quiet `Stop`) → Borderless & Backgroundless at rest**: Per-row utility actions such as **Delta** (`.btn.btn-sm.btn-row-ghost` in Tauri; transparent borderless `div` in GPUI) and quiet **Stop** (`.btn.btn-sm.btn-stop-quiet`) MUST have **no border and no background fill at rest** (muted text only), revealing only a subtle background tint on hover. Never allow base `.btn` rules to cascade a border or surface fill onto row-ghost buttons.
    - **High Contrast accessibility**: `data-theme="high-contrast"` / `Palette::is_high_contrast()` keeps crisp borders everywhere for WCAG AAA separation.
 
 ---
 
 ## 1. Buttons
 
-- **Tauri CSS**: `.btn` + size (`.btn-sm` | `.btn-md` | `.btn-lg`) + variant (`.btn-primary` / `.btn-accent` | `.btn-secondary` | `.btn-ghost` | `.btn-accent-soft` | `.btn-warn` | `.btn-danger` | `.btn-danger-outline`) + shape (`.btn-icon`, `.btn-pill`).
+- **Tauri CSS**: `.btn` + size (`.btn-sm` | `.btn-md` | `.btn-lg`) + variant (`.btn-primary` / `.btn-accent` | `.btn-secondary` | `.btn-ghost` | `.btn-row-ghost` | `.btn-stop-quiet` | `.btn-row-soft` | `.btn-accent-soft` | `.btn-warn` | `.btn-danger` | `.btn-danger-outline`) + shape (`.btn-icon`, `.btn-pill`).
+- **Table Row Utility Buttons**: Use `.btn.btn-sm.btn-row-ghost` (for `Delta` and similar row actions) or `.btn.btn-sm.btn-stop-quiet` (for per-row `Stop`) — strictly borderless and backgroundless at rest with hover-only tint, matching GPUI's transparent borderless row action styling.
 - **Tauri Svelte**: `<Button size="sm|md|lg" variant="primary|accent|secondary|ghost|accent-soft|warn|danger" iconOnly pill>`
 - **GPUI Rust**: `ui_button`, `ui_button_with_icon`, `ui_icon_button` with `ButtonSize::{Sm, Md, Lg}` and `ButtonVariant::{Primary, Secondary, Ghost, Danger, Warn, AccentSoft}`.
 - **Legacy helpers** (`modal_btn`, `modal_btn_when`, `detail_pill_btn`, `empty_media_actions`) delegate directly to `ui_button_with_icon`.

@@ -5,9 +5,12 @@
 :root,
 :root[data-theme="light"] {
   --bg: #E4E4E2;
+  --canvas: #EAEAE7;
   --surface: #FFFFFF;
   --surface-2: #F4F4F2;
   --surface-3: #F8F8F7;
+  --surface-elevated: #FFFFFF;
+  --hover-bg: rgba(24, 24, 27, 0.06);
   --tab-strip-bg: #E4E4E2;
   --border: rgba(24, 24, 27, 0.09);
   --border-strong: rgba(24, 24, 27, 0.16);
@@ -38,9 +41,12 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0C0C0D;
+    --canvas: #121214;
     --surface: #1E1E1E;
     --surface-2: #151515;
     --surface-3: #262626;
+    --surface-elevated: #262626;
+    --hover-bg: rgba(255, 255, 255, 0.08);
     --tab-strip-bg: #0C0C0D;
     --border: rgba(255, 255, 255, 0.08);
     --border-strong: rgba(255, 255, 255, 0.16);
@@ -72,9 +78,12 @@
 
 :root[data-theme="dark"] {
   --bg: #0C0C0D;
+  --canvas: #121214;
   --surface: #1E1E1E;
   --surface-2: #151515;
   --surface-3: #262626;
+  --surface-elevated: #262626;
+  --hover-bg: rgba(255, 255, 255, 0.08);
   --tab-strip-bg: #0C0C0D;
   --border: rgba(255, 255, 255, 0.08);
   --border-strong: rgba(255, 255, 255, 0.16);

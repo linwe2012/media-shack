@@ -791,8 +791,8 @@
   width: 100%;
   padding: 2px;
   border-radius: 7px;
-  background: var(--canvas);
-  border: 1px solid var(--border);
+  background: var(--seg-track-bg, var(--surface-2));
+  border: 1px solid var(--seg-track-border, var(--border));
   gap: 2px;
 }
 
@@ -814,10 +814,10 @@
 }
 
 .inline-delta-mode-btn.active {
-  background: var(--surface-elevated);
+  background: var(--seg-active-bg, var(--surface));
   color: var(--text);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  box-shadow: var(--seg-active-shadow, 0 1px 2px rgba(0, 0, 0, 0.12));
 }
 
 .inline-delta-stack {

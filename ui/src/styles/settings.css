@@ -215,9 +215,12 @@
 :root[data-theme="high-contrast"] {
   color-scheme: dark;
   --bg: #000000;
+  --canvas: #000000;
   --surface: #0A0A0C;
   --surface-2: #000000;
   --surface-3: #141418;
+  --surface-elevated: #141418;
+  --hover-bg: rgba(255, 255, 255, 0.12);
   --tab-strip-bg: #000000;
   --border: rgba(255, 255, 255, 0.42);
   --border-strong: rgba(255, 255, 255, 0.78);
@@ -317,7 +320,8 @@
 
 :root[data-theme="high-contrast"] .tab-mode-btn.active,
 :root[data-theme="high-contrast"] .sidebar-tab-btn.active,
-:root[data-theme="high-contrast"] .seg-btn.active {
+:root[data-theme="high-contrast"] .seg-btn.active,
+:root[data-theme="high-contrast"] .inline-delta-mode-btn.active {
   background: var(--accent-solid);
   color: var(--accent-solid-text);
   box-shadow: none;
