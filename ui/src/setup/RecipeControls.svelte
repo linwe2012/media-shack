@@ -3,6 +3,7 @@
   import { applyCodecDefaults, normalizeCompatOverrides, recipesMatchExactly } from './recipe';
   import SwitchRow from '../components/SwitchRow.svelte';
   import SegmentedControl from '../components/SegmentedControl.svelte';
+  import Slider, { type SliderPreset } from '../components/Slider.svelte';
   import denoiseHelp from '../../../docs/ui/denoise-help.json';
 
   interface Props {
@@ -41,6 +42,48 @@
 
   const av1 = $derived(recipe.codec === 'av1');
   const crfMax = $derived(av1 ? 63 : 51);
+  const FGS_PRESETS: SliderPreset[] = [
+    { value: 0, label: 'Off', title: 'Disable Film Grain Synthesis' },
+    { value: 4, label: '4', title: 'Set Film Grain Synthesis level to 4' },
+    { value: 8, label: '8', title: 'Set Film Grain Synthesis level to 8' },
+    { value: 15, label: '15', title: 'Set Film Grain Synthesis level to 15' },
+    { value: 25, label: '25', title: 'Set Film Grain Synthesis level to 25' },
+    { value: 40, label: '40', title: 'Set Film Grain Synthesis level to 40' },
+  ];
+  const crfPresets = $derived<SliderPreset[]>(av1
+    ? [
+        { value: 20, label: '20', title: 'Archival — near-lossless master quality' },
+        { value: 24, label: '24', title: 'High — crisp archival with good savings' },
+        { value: 27, label: '27', title: 'Balanced (Recommended) — best quality-to-size sweet spot' },
+        { value: 30, label: '30', title: 'Compact — strong space savings' },
+        { value: 34, label: '34', title: 'Small — maximum compression for casual viewing' },
+      ]
+    : [
+        { value: 16, label: '16', title: 'Archival — near-lossless master quality' },
+        { value: 18, label: '18', title: 'High — crisp archival with good savings' },
+        { value: 20, label: '20', title: 'Balanced (Recommended) — best quality-to-size sweet spot' },
+        { value: 22, label: '22', title: 'Compact — strong space savings' },
+        { value: 24, label: '24', title: 'Small — maximum compression for casual viewing' },
+      ]);
+  function crfTier(val: number, isAv1: boolean): string {
+    if (isAv1) {
+      if (val <= 24) return 'Archival';
+      if (val <= 29) return 'Balanced';
+      if (val <= 34) return 'Compact';
+      return 'Small';
+    }
+    if (val <= 18) return 'Archival';
+    if (val <= 21) return 'Balanced';
+    if (val <= 24) return 'Compact';
+    return 'Small';
+  }
+  function fgsTier(val: number): string {
+    if (val <= 0) return 'Off';
+    if (val <= 8) return 'Subtle';
+    if (val <= 18) return 'Film';
+    if (val <= 35) return 'Heavy';
+    return 'Extreme';
+  }
   const compat = $derived(normalizeCompatOverrides(compatOverrides ?? recipe.compat_overrides));
   const hdrMode = $derived(
     compat.tonemap_hdr_to_sdr ? 'sdr' : compat.allow_hdr_encode ? 'hdr' : 'gate'
@@ -784,36 +827,28 @@
                     <div class="rc-row-desc">Lower = higher quality &amp; larger file · Start at {av1 ? '27' : '20'}</div>
                   </div>
                   <div class="rc-row-ctrl rc-ctrl-wide rc-ctrl-stack">
-                    <div class="rc-slider-line">
-                      <input id={id('rng-crf')} type="range" aria-label="Constant Quality CRF slider" min="0" max={crfMax} step="1" bind:value={crfDraft} onpointerdown={() => { crfEditing = true; }} onpointerup={() => { crfEditing = false; }} onpointercancel={() => { crfEditing = false; }} onblur={() => { crfEditing = false; }} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" style={`--range-pct:${Math.round(((crfDraft ?? 20) / crfMax) * 100)}%`} />
-                      <div class="crf-stepper">
-                        <button id={id('btn-crf-dec')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) <= 0} onclick={() => commitCrf(String((crfDraft ?? 20) - 1))} aria-label="Decrease CRF (higher quality)" title="Decrease CRF (higher quality)">−</button>
-                        <input id={id('inp-crf')} class="crf-num-pill" type="number" min="0" max={crfMax} step="1" bind:value={crfDraft} onfocus={() => { crfEditing = true; }} onblur={() => { crfEditing = false; }} onchange={(event) => commitCrf(event.currentTarget.value)} />
-                        <button id={id('btn-crf-inc')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) >= crfMax} onclick={() => commitCrf(String((crfDraft ?? 20) + 1))} aria-label="Increase CRF (smaller file)" title="Increase CRF (smaller file)">+</button>
-                      </div>
-                    </div>
-                    <SegmentedControl
-                      variant="grid"
-                      columns={5}
-                      ariaLabel="CRF quick presets"
-                      options={av1
-                        ? [
-                            { value: '20', label: '20', title: 'Archival — near-lossless master quality' },
-                            { value: '24', label: '24', title: 'High — crisp archival with good savings' },
-                            { value: '27', label: '27', title: 'Balanced (Recommended) — best quality-to-size sweet spot' },
-                            { value: '30', label: '30', title: 'Compact — strong space savings' },
-                            { value: '34', label: '34', title: 'Small — maximum compression for casual viewing' },
-                          ]
-                        : [
-                            { value: '16', label: '16', title: 'Archival — near-lossless master quality' },
-                            { value: '18', label: '18', title: 'High — crisp archival with good savings' },
-                            { value: '20', label: '20', title: 'Balanced (Recommended) — best quality-to-size sweet spot' },
-                            { value: '22', label: '22', title: 'Compact — strong space savings' },
-                            { value: '24', label: '24', title: 'Small — maximum compression for casual viewing' },
-                          ]}
-                      value={String(crfDraft ?? (av1 ? 27 : 20))}
-                      onchange={(v) => commitCrf(v)}
-                    />
+                    <Slider
+                      id={id('rng-crf')}
+                      ariaLabel="Constant Quality CRF slider"
+                      scale="piecewise"
+                      min={0}
+                      max={crfMax}
+                      step={1}
+                      value={crfDraft ?? (av1 ? 27 : 20)}
+                      presets={crfPresets}
+                      endLabel={String(crfMax)}
+                      oninput={(v) => { crfEditing = true; crfDraft = v; }}
+                      onchange={(v) => { crfEditing = false; commitCrf(String(v)); }}
+                    >
+                      {#snippet headerRight()}
+                        <span class="ui-slider-tier">{crfTier(crfDraft ?? (av1 ? 27 : 20), av1)}</span>
+                        <div class="crf-stepper">
+                          <button id={id('btn-crf-dec')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) <= 0} onclick={() => commitCrf(String((crfDraft ?? 20) - 1))} aria-label="Decrease CRF (higher quality)" title="Decrease CRF (higher quality)">−</button>
+                          <input id={id('inp-crf')} class="crf-num-pill" type="number" min="0" max={crfMax} step="1" bind:value={crfDraft} onfocus={() => { crfEditing = true; }} onblur={() => { crfEditing = false; }} onchange={(event) => commitCrf(event.currentTarget.value)} />
+                          <button id={id('btn-crf-inc')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) >= crfMax} onclick={() => commitCrf(String((crfDraft ?? 20) + 1))} aria-label="Increase CRF (smaller file)" title="Increase CRF (smaller file)">+</button>
+                        </div>
+                      {/snippet}
+                    </Slider>
                   </div>
                 </div>
                 {@render crfHelpBox()}
@@ -997,25 +1032,24 @@
                     <div class="rc-row-desc">Models film grain separately to save bitrate on grainy footage</div>
                   </div>
                   <div class="rc-row-ctrl rc-ctrl-wide rc-ctrl-stack">
-                    <div class="rc-slider-line">
-                      <input id={id('rng-film-grain')} class="full-range" type="range" min="0" max="50" step="1" bind:value={filmGrainDraft} onpointerdown={() => { filmGrainEditing = true; }} onpointerup={() => { filmGrainEditing = false; }} onpointercancel={() => { filmGrainEditing = false; }} onblur={() => { filmGrainEditing = false; }} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level slider (0 to 50)" />
-                      <input id={id('inp-film-grain')} class="crf-num-pill" type="number" min="0" max="50" step="1" bind:value={filmGrainDraft} onfocus={() => { filmGrainEditing = true; }} onblur={() => { filmGrainEditing = false; }} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
-                    </div>
-                    <SegmentedControl
-                      variant="grid"
-                      columns={6}
-                      ariaLabel="AV1 Film Grain Synthesis presets"
-                      options={[
-                        { value: '0', label: 'Off', title: 'Disable Film Grain Synthesis' },
-                        { value: '4', label: '4', title: 'Set Film Grain Synthesis level to 4' },
-                        { value: '8', label: '8', title: 'Set Film Grain Synthesis level to 8' },
-                        { value: '15', label: '15', title: 'Set Film Grain Synthesis level to 15' },
-                        { value: '25', label: '25', title: 'Set Film Grain Synthesis level to 25' },
-                        { value: '40', label: '40', title: 'Set Film Grain Synthesis level to 40' },
-                      ]}
-                      value={String(recipe.film_grain ?? 0)}
-                      onchange={(v) => setFilmGrain(Number(v))}
-                    />
+                    <Slider
+                      id={id('rng-film-grain')}
+                      ariaLabel="AV1 Film Grain level slider (0 to 50)"
+                      scale="piecewise"
+                      min={0}
+                      max={50}
+                      step={1}
+                      value={filmGrainDraft}
+                      presets={FGS_PRESETS}
+                      endLabel="50"
+                      oninput={(v) => { filmGrainEditing = true; filmGrainDraft = v; }}
+                      onchange={(v) => { filmGrainEditing = false; setFilmGrain(v); }}
+                    >
+                      {#snippet headerRight()}
+                        <span class="ui-slider-tier">{fgsTier(filmGrainDraft)}</span>
+                        <input id={id('inp-film-grain')} class="crf-num-pill" type="number" min="0" max="50" step="1" bind:value={filmGrainDraft} onfocus={() => { filmGrainEditing = true; }} onblur={() => { filmGrainEditing = false; }} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
+                      {/snippet}
+                    </Slider>
                   </div>
                 </div>
                 {#if (recipe.film_grain ?? 0) > 0}
@@ -1391,41 +1425,35 @@
     </div>
 
     <div class="field-block">
-      <div class="setup-row-between">
-        <span class="field-label" style="display:inline-flex;align-items:center;">
-          <label for={id('inp-crf')} style="cursor: default;">Constant Quality (CRF <span id={id('lbl-crf-range')}>0–{crfMax}</span>)</label>
-          <button type="button" class="help-q-btn" data-help-toggle={id('help-crf-box')} aria-expanded={Boolean(help['crf'])} class:active={help['crf']} onclick={() => help['crf'] = !help['crf']} title="Which CRF number should I choose?">?</button>
-        </span>
-        <div class="crf-stepper">
-          <button id={id('btn-crf-dec')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) <= 0} onclick={() => commitCrf(String((crfDraft ?? 20) - 1))} aria-label="Decrease CRF (higher quality)" title="Decrease CRF (higher quality)">−</button>
-          <input id={id('inp-crf')} class="crf-num-pill" type="number" min="0" max={crfMax} step="1" bind:value={crfDraft} onfocus={() => { crfEditing = true; }} onblur={() => { crfEditing = false; }} onchange={(event) => commitCrf(event.currentTarget.value)} />
-          <button id={id('btn-crf-inc')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) >= crfMax} onclick={() => commitCrf(String((crfDraft ?? 20) + 1))} aria-label="Increase CRF (smaller file)" title="Increase CRF (smaller file)">+</button>
-        </div>
-      </div>
-      <input id={id('rng-crf')} type="range" aria-label="Constant Quality CRF slider" min="0" max={crfMax} step="1" bind:value={crfDraft} onpointerdown={() => { crfEditing = true; }} onpointerup={() => { crfEditing = false; }} onpointercancel={() => { crfEditing = false; }} onblur={() => { crfEditing = false; }} onchange={(event) => commitCrf(event.currentTarget.value)} class="crf-range-full" style={`--range-pct:${Math.round(((crfDraft ?? 20) / crfMax) * 100)}%`} />
-      <div class="crf-hints"><span>Higher quality</span><span>Smaller file</span></div>
-      <SegmentedControl
-        variant="grid"
-        columns={5}
-        ariaLabel="CRF quick presets"
-        options={av1
-          ? [
-              { value: '20', label: '20', title: 'Archival — near-lossless master quality' },
-              { value: '24', label: '24', title: 'High — crisp archival with good savings' },
-              { value: '27', label: '27', title: 'Balanced (Recommended) — best quality-to-size sweet spot' },
-              { value: '30', label: '30', title: 'Compact — strong space savings' },
-              { value: '34', label: '34', title: 'Small — maximum compression for casual viewing' },
-            ]
-          : [
-              { value: '16', label: '16', title: 'Archival — near-lossless master quality' },
-              { value: '18', label: '18', title: 'High — crisp archival with good savings' },
-              { value: '20', label: '20', title: 'Balanced (Recommended) — best quality-to-size sweet spot' },
-              { value: '22', label: '22', title: 'Compact — strong space savings' },
-              { value: '24', label: '24', title: 'Small — maximum compression for casual viewing' },
-            ]}
-        value={String(crfDraft ?? (av1 ? 27 : 20))}
-        onchange={(v) => commitCrf(v)}
-      />
+      <Slider
+        id={id('rng-crf')}
+        ariaLabel="Constant Quality CRF slider"
+        scale="piecewise"
+        min={0}
+        max={crfMax}
+        step={1}
+        value={crfDraft ?? (av1 ? 27 : 20)}
+        presets={crfPresets}
+        endLabel={String(crfMax)}
+        hints={['Higher quality', 'Smaller file']}
+        oninput={(v) => { crfEditing = true; crfDraft = v; }}
+        onchange={(v) => { crfEditing = false; commitCrf(String(v)); }}
+      >
+        {#snippet headerLeft()}
+          <span class="field-label" style="display:inline-flex;align-items:center;">
+            <label for={id('inp-crf')} style="cursor: default;">Constant Quality (CRF <span id={id('lbl-crf-range')}>0–{crfMax}</span>)</label>
+            <button type="button" class="help-q-btn" data-help-toggle={id('help-crf-box')} aria-expanded={Boolean(help['crf'])} class:active={help['crf']} onclick={() => help['crf'] = !help['crf']} title="Which CRF number should I choose?">?</button>
+          </span>
+        {/snippet}
+        {#snippet headerRight()}
+          <span class="ui-slider-tier">{crfTier(crfDraft ?? (av1 ? 27 : 20), av1)}</span>
+          <div class="crf-stepper">
+            <button id={id('btn-crf-dec')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) <= 0} onclick={() => commitCrf(String((crfDraft ?? 20) - 1))} aria-label="Decrease CRF (higher quality)" title="Decrease CRF (higher quality)">−</button>
+            <input id={id('inp-crf')} class="crf-num-pill" type="number" min="0" max={crfMax} step="1" bind:value={crfDraft} onfocus={() => { crfEditing = true; }} onblur={() => { crfEditing = false; }} onchange={(event) => commitCrf(event.currentTarget.value)} />
+            <button id={id('btn-crf-inc')} type="button" class="crf-step-btn" disabled={(crfDraft ?? 20) >= crfMax} onclick={() => commitCrf(String((crfDraft ?? 20) + 1))} aria-label="Increase CRF (smaller file)" title="Increase CRF (smaller file)">+</button>
+          </div>
+        {/snippet}
+      </Slider>
       {@render crfHelpBox()}
     </div>
 
@@ -1523,29 +1551,30 @@
     </div>
 
     <div class="field-block" class:hidden={!av1}>
-      <div class="setup-row-between" style="gap:6px;">
-        <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
-          <label for={id('inp-film-grain')} style="cursor: default;">Film Grain Synthesis (FGS)</label>
-          <button type="button" class="help-q-btn" data-help-toggle={id('help-fgs-box')} aria-expanded={Boolean(help['fgs'])} class:active={help['fgs']} onclick={() => help['fgs'] = !help['fgs']} title="What does AV1 Film Grain Synthesis do?">?</button>
-        </span>
-        <input id={id('inp-film-grain')} class="crf-num-pill" type="number" min="0" max="50" step="1" bind:value={filmGrainDraft} onfocus={() => { filmGrainEditing = true; }} onblur={() => { filmGrainEditing = false; }} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
-      </div>
-      <input id={id('rng-film-grain')} class="full-range" type="range" min="0" max="50" step="1" bind:value={filmGrainDraft} onpointerdown={() => { filmGrainEditing = true; }} onpointerup={() => { filmGrainEditing = false; }} onpointercancel={() => { filmGrainEditing = false; }} onblur={() => { filmGrainEditing = false; }} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level slider (0 to 50)" />
-      <SegmentedControl
-        variant="grid"
-        columns={6}
-        ariaLabel="AV1 Film Grain Synthesis presets"
-        options={[
-          { value: '0', label: 'Off', title: 'Disable Film Grain Synthesis' },
-          { value: '4', label: '4', title: 'Set Film Grain Synthesis level to 4' },
-          { value: '8', label: '8', title: 'Set Film Grain Synthesis level to 8' },
-          { value: '15', label: '15', title: 'Set Film Grain Synthesis level to 15' },
-          { value: '25', label: '25', title: 'Set Film Grain Synthesis level to 25' },
-          { value: '40', label: '40', title: 'Set Film Grain Synthesis level to 40' },
-        ]}
-        value={String(recipe.film_grain ?? 0)}
-        onchange={(v) => setFilmGrain(Number(v))}
-      />
+      <Slider
+        id={id('rng-film-grain')}
+        ariaLabel="AV1 Film Grain level slider (0 to 50)"
+        scale="piecewise"
+        min={0}
+        max={50}
+        step={1}
+        value={filmGrainDraft}
+        presets={FGS_PRESETS}
+        endLabel="50"
+        oninput={(v) => { filmGrainEditing = true; filmGrainDraft = v; }}
+        onchange={(v) => { filmGrainEditing = false; setFilmGrain(v); }}
+      >
+        {#snippet headerLeft()}
+          <span class="field-label" style="display:inline-flex;align-items:center;white-space:nowrap;">
+            <label for={id('inp-film-grain')} style="cursor: default;">Film Grain Synthesis (FGS)</label>
+            <button type="button" class="help-q-btn" data-help-toggle={id('help-fgs-box')} aria-expanded={Boolean(help['fgs'])} class:active={help['fgs']} onclick={() => help['fgs'] = !help['fgs']} title="What does AV1 Film Grain Synthesis do?">?</button>
+          </span>
+        {/snippet}
+        {#snippet headerRight()}
+          <span class="ui-slider-tier">{fgsTier(filmGrainDraft)}</span>
+          <input id={id('inp-film-grain')} class="crf-num-pill" type="number" min="0" max="50" step="1" bind:value={filmGrainDraft} onfocus={() => { filmGrainEditing = true; }} onblur={() => { filmGrainEditing = false; }} onchange={(event) => setFilmGrain(Number(event.currentTarget.value))} aria-label="AV1 Film Grain level (0 to 50)" />
+        {/snippet}
+      </Slider>
       {#if (recipe.film_grain ?? 0) > 0}
         {@const preDenoiseActive = (recipe.denoise_filter ?? 'off') !== 'off'}
         <SwitchRow

@@ -101,7 +101,7 @@ const SECTIONS: &[SettingsSectionDef] = &[
     SettingsSectionDef {
         id: "appearance",
         label: "Appearance",
-        keywords: "theme dark light contrast accent color custom hex font typography glass blur mica transparency window material",
+        keywords: "theme dark light contrast accent color custom hex font typography glass blur mica transparency window material quit exit close window idle dock",
         debug_only: false,
         approx_height: 520.0,
     },

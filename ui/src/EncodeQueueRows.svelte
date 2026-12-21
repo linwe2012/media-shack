@@ -513,7 +513,7 @@
                   {/if}
                 </div>
                 {#if row.posterUrl}
-                  <img src={row.posterUrl} alt="" loading="lazy" onload={onThumbLoad} onerror={onThumbError} />
+                  <img src={row.posterUrl} alt="" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
                 {/if}
                 <label class="tc-card-chk" title={row.selectable ? `Select ${row.name}` : 'Already queued'}>
                   <input type="checkbox" class="job-chk" checked={state.checked} disabled={!row.selectable} onclick={(event) => { lastCheckboxShiftKey = event.shiftKey; }} onchange={(event) => { const shift = lastCheckboxShiftKey; lastCheckboxShiftKey = false; props.onToggleSelection(row.id, event.currentTarget.checked, shift); }} />
@@ -673,7 +673,7 @@
                 {/if}
               </div>
               {#if row.posterUrl}
-                <img src={row.posterUrl} alt="" loading="lazy" onload={onThumbLoad} onerror={onThumbError} />
+                <img src={row.posterUrl} alt="" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
               {/if}
             </div>
           </td>

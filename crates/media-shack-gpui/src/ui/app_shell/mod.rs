@@ -64,7 +64,15 @@ use crate::ui::organize_view::OrganizeUiState;
 use crate::ui::preview_modal::{InlinePreviewCompareState, PreviewCompareState};
 use crate::ui::queue_view::QueuePageState;
 use crate::ui::repair_view::RepairUiState;
-use crate::ui::slider::{MediaSlider, MediaSliderEvent};
+use crate::ui::slider::{MediaSlider, MediaSliderEvent, SliderScale};
+
+pub(in crate::ui) fn crf_markers_for_codec(is_av1: bool) -> Vec<f32> {
+    if is_av1 {
+        vec![20.0, 24.0, 27.0, 30.0, 34.0]
+    } else {
+        vec![16.0, 18.0, 20.0, 22.0, 24.0]
+    }
+}
 use crate::ui::tasks_view::TasksUiState;
 use crate::ui::theme::Palette;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -279,19 +287,50 @@ impl MediaShackApp {
                     .find(|q| q.id == m.active_queue_id)
                     .or_else(|| m.queues.first())
             })
-            .map(|q| (q.recipe.crf, q.recipe.codec.crf_range().1))
-            .unwrap_or((20, 51));
-        let (initial_crf, initial_crf_max) = initial_crf;
+            .map(|q| {
+                (
+                    q.recipe.crf,
+                    q.recipe.codec.crf_range().1,
+                    q.recipe.codec == VideoCodec::Av1,
+                    q.recipe.film_grain.unwrap_or(0),
+                )
+            })
+            .unwrap_or((20, 51, false, 0));
+        let (initial_crf, initial_crf_max, initial_is_av1, initial_fgs) = initial_crf;
 
         let mpv_status = MpvStatus::pending();
         let mpv_player = None;
 
-        let crf_slider =
-            cx.new(|_| MediaSlider::new(0.0, initial_crf_max as f32, 1.0, initial_crf as f32));
-        let titlebar_alpha_slider =
-            cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.titlebar_alpha as f32));
-        let bg_alpha_slider =
-            cx.new(|_| MediaSlider::new(0.0, 100.0, 1.0, ui_settings.bg_alpha as f32));
+        let crf_slider = cx.new(|_| {
+            MediaSlider::new(0.0, initial_crf_max as f32, 1.0, initial_crf as f32)
+                .with_scale(SliderScale::Piecewise)
+                .with_markers(crf_markers_for_codec(initial_is_av1))
+        });
+        let fgs_slider = cx.new(|_| {
+            MediaSlider::new(0.0, 50.0, 1.0, initial_fgs as f32)
+                .with_scale(SliderScale::Piecewise)
+                .with_markers(vec![0.0, 4.0, 8.0, 15.0, 25.0, 40.0])
+        });
+        let job_edit_crf_slider = cx.new(|_| {
+            MediaSlider::new(0.0, 51.0, 1.0, 20.0)
+                .with_scale(SliderScale::Piecewise)
+                .with_markers(crf_markers_for_codec(false))
+        });
+        let job_edit_fgs_slider = cx.new(|_| {
+            MediaSlider::new(0.0, 50.0, 1.0, 0.0)
+                .with_scale(SliderScale::Piecewise)
+                .with_markers(vec![0.0, 4.0, 8.0, 15.0, 25.0, 40.0])
+        });
+        let titlebar_alpha_slider = cx.new(|_| {
+            MediaSlider::new(0.0, 100.0, 1.0, ui_settings.titlebar_alpha as f32)
+                .with_scale(SliderScale::Linear)
+                .with_markers(vec![40.0, 60.0, 80.0, 100.0])
+        });
+        let bg_alpha_slider = cx.new(|_| {
+            MediaSlider::new(0.0, 100.0, 1.0, ui_settings.bg_alpha as f32)
+                .with_scale(SliderScale::Linear)
+                .with_markers(vec![40.0, 60.0, 80.0, 100.0])
+        });
         let preview_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
         let compare_seek_slider = cx.new(|_| MediaSlider::new_compact(0.0, 60.0, 0.1, 0.0));
         let inline_compare_seek_slider =
@@ -304,6 +343,39 @@ impl MediaShackApp {
             }
             let MediaSliderEvent::Change(val) = *event;
             this.set_active_tab_crf(val.round() as u32, false, true, cx);
+        });
+        let sub_fgs = cx.subscribe(&fgs_slider, |this, _, event: &MediaSliderEvent, cx| {
+            if this.transcode.syncing_setup_controls {
+                return;
+            }
+            let MediaSliderEvent::Change(val) = *event;
+            this.set_active_tab_fgs(val.round() as u8, false, true, cx);
+        });
+        let sub_je_crf = cx.subscribe(&job_edit_crf_slider, |this, _, event: &MediaSliderEvent, cx| {
+            if this.transcode.syncing_setup_controls {
+                return;
+            }
+            let MediaSliderEvent::Change(val) = *event;
+            let (min_c, max_c) = this.transcode.job_edit_recipe.codec.crf_range();
+            let clamped = (val.round() as u32).clamp(min_c, max_c);
+            if this.transcode.job_edit_recipe.crf != clamped {
+                this.transcode.job_edit_recipe.crf = clamped;
+                this.transcode.job_edit_recipe.preset_name = None;
+                cx.notify();
+            }
+        });
+        let sub_je_fgs = cx.subscribe(&job_edit_fgs_slider, |this, _, event: &MediaSliderEvent, cx| {
+            if this.transcode.syncing_setup_controls {
+                return;
+            }
+            let MediaSliderEvent::Change(val) = *event;
+            let clamped = (val.round() as u8).clamp(0, 50);
+            let next_fg = if clamped > 0 { Some(clamped) } else { None };
+            if this.transcode.job_edit_recipe.film_grain != next_fg {
+                this.transcode.job_edit_recipe.film_grain = next_fg;
+                this.transcode.job_edit_recipe.preset_name = None;
+                cx.notify();
+            }
         });
         let sub_tb = cx.subscribe_in(
             &titlebar_alpha_slider,
@@ -920,6 +992,9 @@ impl MediaShackApp {
             tab_drive_checking: false,
             _slider_subs: vec![
                 sub_crf,
+                sub_fgs,
+                sub_je_crf,
+                sub_je_fgs,
                 sub_tb,
                 sub_bg,
                 sub_seek,
@@ -985,6 +1060,9 @@ impl MediaShackApp {
                 scroll_handle: UniformListScrollHandle::new(),
                 gallery_scroll_handle: UniformListScrollHandle::new(),
                 crf_slider,
+                fgs_slider,
+                job_edit_crf_slider,
+                job_edit_fgs_slider,
                 tab_setup_sync: tab_setup_sync::TabSetupSync::new(),
                 syncing_setup_controls: false,
                 setup_inputs_queue_id: initial_setup_inputs_queue_id,
@@ -1382,6 +1460,10 @@ impl MediaShackApp {
             cx.notify();
             false
         } else {
+            if self.settings.ui_settings.quit_on_close_when_idle {
+                self.backend.release_instance_lock();
+                cx.quit();
+            }
             true
         }
     }
@@ -1912,6 +1994,26 @@ impl MediaShackApp {
         self.enqueue_tab_save(next, sync_slider, debounce, cx);
     }
 
+    pub(in crate::ui) fn set_active_tab_fgs(
+        &mut self,
+        raw_fgs: u8,
+        sync_slider: bool,
+        debounce: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut next) = self.active_tab().cloned() else {
+            return;
+        };
+        let clamped = raw_fgs.min(50);
+        let next_fg = if clamped > 0 { Some(clamped) } else { None };
+        if next.recipe.film_grain == next_fg {
+            return;
+        }
+        next.recipe.film_grain = next_fg;
+        next.recipe.preset_name = None;
+        self.enqueue_tab_save(next, sync_slider, debounce, cx);
+    }
+
     fn ensure_tab_writer_running(&mut self, cx: &mut Context<Self>) {
         if self.transcode.tab_setup_sync.is_writer_active() {
             return;
@@ -1925,7 +2027,9 @@ impl MediaShackApp {
                 loop {
                     let wait_for = this
                         .read_with(cx, |app, cx| {
-                            let hold_qid = if app.transcode.crf_slider.read(cx).is_dragging() {
+                            let hold_qid = if app.transcode.crf_slider.read(cx).is_dragging()
+                                || app.transcode.fgs_slider.read(cx).is_dragging()
+                            {
                                 Some(app.active_queue_id())
                             } else {
                                 None
@@ -1946,7 +2050,9 @@ impl MediaShackApp {
 
                 let next_job = this
                     .update(cx, |app, cx| {
-                        let hold_qid = if app.transcode.crf_slider.read(cx).is_dragging() {
+                        let hold_qid = if app.transcode.crf_slider.read(cx).is_dragging()
+                            || app.transcode.fgs_slider.read(cx).is_dragging()
+                        {
                             Some(app.active_queue_id())
                         } else {
                             None
@@ -2097,17 +2203,23 @@ impl MediaShackApp {
 
     pub(in crate::ui) fn sync_crf_slider_from_active_tab(&mut self, cx: &mut Context<Self>) {
         if let Some(tab) = self.active_tab().cloned() {
+            let is_av1 = tab.recipe.codec == VideoCodec::Av1;
             let max_c = tab.recipe.codec.crf_range().1 as f32;
             let cur_crf = tab.recipe.crf as f32;
+            let cur_fgs = tab.recipe.film_grain.unwrap_or(0) as f32;
             self.transcode.syncing_setup_controls = true;
             self.transcode.crf_slider.update(cx, |st, cx| {
+                st.set_scale_and_markers(SliderScale::Piecewise, crf_markers_for_codec(is_av1), cx);
                 st.sync_range_and_value(0.0, max_c, cur_crf, cx);
+            });
+            self.transcode.fgs_slider.update(cx, |st, cx| {
+                st.sync_range_and_value(0.0, 50.0, cur_fgs, cx);
             });
             self.transcode.syncing_setup_controls = false;
         }
     }
 
-    /// Syncs all imperative GPUI setup controls (CRF slider + text inputs) to the active tab.
+    /// Syncs all imperative GPUI setup controls (CRF/FGS sliders + text inputs) to the active tab.
     pub(in crate::ui) fn sync_active_tab_setup_controls(
         &mut self,
         window: &mut Window,
@@ -2116,10 +2228,16 @@ impl MediaShackApp {
         if let Some(tab) = self.active_tab().cloned() {
             self.transcode.syncing_setup_controls = true;
             self.transcode.setup_inputs_queue_id = tab.id.clone();
+            let is_av1 = tab.recipe.codec == VideoCodec::Av1;
             let max_c = tab.recipe.codec.crf_range().1 as f32;
             let cur_crf = tab.recipe.crf as f32;
+            let cur_fgs = tab.recipe.film_grain.unwrap_or(0) as f32;
             self.transcode.crf_slider.update(cx, |st, cx| {
+                st.set_scale_and_markers(SliderScale::Piecewise, crf_markers_for_codec(is_av1), cx);
                 st.set_range_and_value(0.0, max_c, cur_crf, cx);
+            });
+            self.transcode.fgs_slider.update(cx, |st, cx| {
+                st.set_range_and_value(0.0, 50.0, cur_fgs, cx);
             });
             let cflg = tab.recipe.custom_flags.unwrap_or_default();
             let tmpl = tab.output_config.path_template.unwrap_or_default();

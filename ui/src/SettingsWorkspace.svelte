@@ -98,6 +98,7 @@
           { label: 'Confirm before replacing original', keywords: 'replace original completed output confirm prompt muted' },
           { label: 'Confirm replace when output is larger', keywords: 'larger encoded output confirm prompt replace' },
           { label: 'Permanently delete original on replace', keywords: 'trash os trash share permanent delete original' },
+          { label: 'Exit app when closing window (when idle)', keywords: 'quit exit close window idle dock button' },
           { label: 'Reset permanent replacement confirmations', keywords: 'reset permanent replace confirmation dialog' },
           { label: 'Table Font Size', keywords: '10px 11px 12px 13px 14px queue explore library text size table' },
         ],
@@ -745,6 +746,7 @@
             label="Title Bar Transparency"
             valueDisplay={`${settingsView.titlebarTransparency}%`}
             ariaLabel="Title bar transparency percentage"
+            scale="linear"
             min={0}
             max={100}
             step={1}
@@ -757,6 +759,7 @@
             label="Background Transparency"
             valueDisplay={`${settingsView.bgTransparency}%`}
             ariaLabel="Background transparency percentage"
+            scale="linear"
             min={0}
             max={100}
             step={1}
@@ -828,6 +831,13 @@
       subtitle="When off, moves originals to OS Trash on supported volumes. On a verified share without Trash, a separate setting controls whether Replace asks again."
       checked={settingsView.replaceOriginalPermanentDelete}
       onchange={(enabled) => emit('ms-settings-replace-permanent-delete', { enabled })}
+    />
+    <SwitchRow
+      id="st-quit-on-close-when-idle"
+      title="Exit app when closing window (when idle)"
+      subtitle="Quit Media Shack when clicking the window close button if no job is actively running. When off, closing the window keeps the app in the Dock."
+      checked={settingsView.quitOnCloseWhenIdle}
+      onchange={(enabled) => emit('ms-settings-quit-on-close-when-idle', { enabled })}
     />
     <button type="button" class="btn btn-sm btn-secondary"
       onclick={() => emit("ms-settings-reset-permanent-replace", {})}>

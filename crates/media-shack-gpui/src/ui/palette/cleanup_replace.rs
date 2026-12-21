@@ -327,9 +327,13 @@ impl MediaShackApp {
                 app.transcode.replace_in_flight_sources.remove(&lock_key);
                 match res {
                     Ok(updated_job) => {
-                        app.preview
+                        if let Some(old_path) = app
+                            .preview
                             .poster_cache_paths
-                            .remove(&updated_job.source_path);
+                            .remove(&updated_job.source_path)
+                        {
+                            app.backend.evict_decoded_poster_path(&old_path);
+                        }
                         if close_detail {
                             app.transcode.detail_job_id = None;
                         }

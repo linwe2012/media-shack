@@ -3,8 +3,7 @@
   import { emitAppEvent } from "../chrome/events";
   import { settingsView, type SettingsModelDownloadProgress } from "../settings-view.svelte";
   import { sidebarState } from "./sidebar-state.svelte";
-  import SwitchRow from "../components/SwitchRow.svelte";
-  import SegmentedControl from "../components/SegmentedControl.svelte";
+  import { SegmentedControl, Slider, SwitchRow } from "../primitives";
 
   const cfg = $derived(sidebarState.modeConfig);
   let clearingCache = $state(false);
@@ -123,35 +122,38 @@
           onchange={(checked) => cfg.onTogglePerceptual(checked)}
         />
         <div class="field-block" style="margin-top:6px;{cfg.dedupePerceptual ? '' : 'opacity:0.5;pointer-events:none;'}">
-          <div class="setup-row-between">
-            <span class="field-label">Perceptual Match Threshold</span>
-            <div class="inline-row" style="gap:6px;">
-              <span id="cfg-ded-perc-val" class="mono" style="font-size:11.5px;font-weight:600;">≥{cfg.dedupePerceptualPct}%</span>
-              {#if cfg.dedupePerceptualPct !== cfg.defaultPerceptualPct}
-                <button type="button" id="cfg-ded-perc-reset" class="btn-link" style="font-size:10.5px;" onclick={() => cfg.onPerceptualPctReset()}>
-                  Reset {cfg.defaultPerceptualPct}%
-                </button>
-              {/if}
-            </div>
-          </div>
-          <input
-            type="range"
+          <Slider
             id="cfg-ded-perc-pct"
-            min="60"
-            max="99"
-            step="1"
+            ariaLabel="Perceptual match similarity percentage"
+            scale="linear"
+            min={60}
+            max={99}
+            step={1}
             value={cfg.dedupePerceptualPct}
-            class="crf-range-full"
-            style={`--range-pct:${pctRange}%`}
-            aria-label="Perceptual match similarity percentage"
             disabled={!cfg.dedupePerceptual}
-            oninput={(e) => cfg.onPerceptualPctInput(Number((e.currentTarget as HTMLInputElement).value))}
-          />
-          <div class="setup-row-between muted" style="font-size:10px;">
-            <span>60% (Broader)</span>
-            <span>Default {cfg.defaultPerceptualPct}%</span>
-            <span>99% (Strict)</span>
-          </div>
+            presets={[
+              { value: 60, label: '60%' },
+              { value: cfg.defaultPerceptualPct, label: `${cfg.defaultPerceptualPct}%` },
+              { value: 99, label: '99%' },
+            ]}
+            hints={['Broader', 'Strict']}
+            oninput={(v) => cfg.onPerceptualPctInput(v)}
+            onchange={(v) => cfg.onPerceptualPctInput(v)}
+          >
+            {#snippet headerLeft()}
+              <span class="field-label">Perceptual Match Threshold</span>
+            {/snippet}
+            {#snippet headerRight()}
+              <div class="inline-row" style="gap:6px;">
+                <span id="cfg-ded-perc-val" class="mono" style="font-size:11.5px;font-weight:600;">≥{cfg.dedupePerceptualPct}%</span>
+                {#if cfg.dedupePerceptualPct !== cfg.defaultPerceptualPct}
+                  <button type="button" id="cfg-ded-perc-reset" class="btn-link" style="font-size:10.5px;" onclick={() => cfg.onPerceptualPctReset()}>
+                    Reset {cfg.defaultPerceptualPct}%
+                  </button>
+                {/if}
+              </div>
+            {/snippet}
+          </Slider>
         </div>
         {#if cfg.sideTab === "duplicates"}
           <button

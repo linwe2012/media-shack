@@ -7,6 +7,28 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+fn crf_tier(crf: u32, is_av1: bool) -> &'static str {
+    if is_av1 {
+        if crf <= 24 {
+            "Archival"
+        } else if crf <= 29 {
+            "Balanced"
+        } else if crf <= 34 {
+            "Compact"
+        } else {
+            "Small"
+        }
+    } else if crf <= 18 {
+        "Archival"
+    } else if crf <= 21 {
+        "Balanced"
+    } else if crf <= 24 {
+        "Compact"
+    } else {
+        "Small"
+    }
+}
+
 fn apply_builtin_tier_preserving_rules(
     recipe: &mut EncodeRecipe,
     variant: Option<PresetVariant>,
@@ -390,6 +412,14 @@ impl MediaShackApp {
                                             .gap(px(4.0))
                                             .child(
                                                 div()
+                                                    .mr(px(2.0))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::muted())
+                                                    .child(crf_tier(cur_crf, is_av1)),
+                                            )
+                                            .child(
+                                                div()
                                                     .id("btn-crf-dec")
                                                     .w(px(20.0))
                                                     .h(px(20.0))
@@ -478,6 +508,47 @@ impl MediaShackApp {
                                     }),
                             )
                             .child(self.transcode.crf_slider.clone())
+                            .child({
+                                const AV1_CRF_PRESETS: &[SliderPreset] = &[
+                                    SliderPreset { label: "20", value: 20.0 },
+                                    SliderPreset { label: "24", value: 24.0 },
+                                    SliderPreset { label: "27", value: 27.0 },
+                                    SliderPreset { label: "30", value: 30.0 },
+                                    SliderPreset { label: "34", value: 34.0 },
+                                ];
+                                const HEVC_CRF_PRESETS: &[SliderPreset] = &[
+                                    SliderPreset { label: "16", value: 16.0 },
+                                    SliderPreset { label: "18", value: 18.0 },
+                                    SliderPreset { label: "20", value: 20.0 },
+                                    SliderPreset { label: "22", value: 22.0 },
+                                    SliderPreset { label: "24", value: 24.0 },
+                                ];
+                                let crf_presets = if is_av1 {
+                                    AV1_CRF_PRESETS
+                                } else {
+                                    HEVC_CRF_PRESETS
+                                };
+                                let app_weak = cx.entity().downgrade();
+                                slider_marker_row(
+                                    "crf-opt",
+                                    SliderScale::Piecewise,
+                                    0.0,
+                                    crf_max as f32,
+                                    recipe.crf as f32,
+                                    crf_presets,
+                                    Some(if is_av1 { "63" } else { "51" }),
+                                    move |val, _, cx| {
+                                        let _ = app_weak.update(cx, |this, cx| {
+                                            this.set_active_tab_crf(
+                                                val.round() as u32,
+                                                true,
+                                                false,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                )
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -487,26 +558,6 @@ impl MediaShackApp {
                                     .child("Higher quality")
                                     .child("Smaller file"),
                             )
-                            .child({
-                                let crf_presets: [u32; 5] = if is_av1 {
-                                    [20, 24, 27, 30, 34]
-                                } else {
-                                    [16, 18, 20, 22, 24]
-                                };
-                                let cur_crf = recipe.crf;
-                                seg_track().children(crf_presets.into_iter().map(|val| {
-                                    let on = cur_crf == val;
-                                    seg_option(
-                                        SharedString::from(format!("crf-opt-{val}")),
-                                        val.to_string(),
-                                        on,
-                                        true,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.set_active_tab_crf(val, true, false, cx);
-                                        }),
-                                    )
-                                }))
-                            })
                             .when(help_crf, |d| {
                                 if is_av1 {
                                     let rows: [(&str, &str, &str); 3] = [

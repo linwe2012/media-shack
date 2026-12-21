@@ -33,7 +33,10 @@ pub use segmented::{
     seg_bare_bar, seg_grid_row, seg_option, seg_option_base, seg_track, seg_track_bar,
     seg_track_grid, sidebar_seg_pair, toolbar_seg_group,
 };
-pub use sliders::{slider_field, slider_with_presets, SliderPreset};
+pub use crate::ui::slider::SliderScale;
+pub use sliders::{
+    slider_field, slider_marker_row, slider_value_pill, slider_with_presets, SliderPreset,
+};
 pub use surfaces::{
     dismissible_pill, metric_pill, modal_backdrop, modal_scroll_region, pill_badge,
     popover_backdrop, settings_status_pill, sidebar_card, status_badge, status_dot, status_row,

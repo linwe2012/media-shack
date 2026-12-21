@@ -58,6 +58,127 @@ impl DecodedComparisonFrames {
     }
 }
 
+/// Maximum number of decoded poster `RenderImage` entries held in RAM.
+/// At 480×270 BGRA (~506 KiB each), 512 entries is ~256 MiB worst-case.
+pub const DECODED_POSTER_CACHE_MAX_ENTRIES: usize = 512;
+/// Maximum total decoded pixel bytes held in the in-memory poster LRU cache.
+pub const DECODED_POSTER_CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+struct DecodedPosterEntry {
+    image: Arc<RenderImage>,
+    byte_len: usize,
+    seq: u64,
+}
+
+struct DecodedPosterCache {
+    entries: HashMap<PathBuf, DecodedPosterEntry>,
+    order: std::collections::VecDeque<(PathBuf, u64)>,
+    total_bytes: usize,
+    next_seq: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl DecodedPosterCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            total_bytes: 0,
+            next_seq: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
+    }
+
+    fn get(&mut self, path: &Path) -> Option<Arc<RenderImage>> {
+        let entry = self.entries.get_mut(path)?;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        entry.seq = seq;
+        let image = Arc::clone(&entry.image);
+        self.order.push_back((path.to_path_buf(), seq));
+        self.maybe_compact_order();
+        Some(image)
+    }
+
+    fn insert(&mut self, path: PathBuf, image: Arc<RenderImage>, byte_len: usize) {
+        if let Some(prev) = self.entries.remove(&path) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len);
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.entries.insert(
+            path.clone(),
+            DecodedPosterEntry {
+                image,
+                byte_len,
+                seq,
+            },
+        );
+        self.order.push_back((path, seq));
+        self.evict_if_needed();
+        self.maybe_compact_order();
+    }
+
+    fn remove(&mut self, path: &Path) -> bool {
+        if let Some(prev) = self.entries.remove(path) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.byte_len);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.entries.len() > self.max_entries
+            || (self.total_bytes > self.max_bytes && self.entries.len() > 1)
+        {
+            let Some((candidate_path, candidate_seq)) = self.order.pop_front() else {
+                break;
+            };
+            let is_live = self
+                .entries
+                .get(&candidate_path)
+                .is_some_and(|e| e.seq == candidate_seq);
+            if is_live {
+                if let Some(removed) = self.entries.remove(&candidate_path) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
+                }
+            }
+        }
+    }
+
+    fn maybe_compact_order(&mut self) {
+        if self.order.len() > self.entries.len().saturating_mul(4).saturating_add(64) {
+            let entries = &self.entries;
+            self.order
+                .retain(|(p, seq)| entries.get(p).is_some_and(|e| e.seq == *seq));
+        }
+    }
+}
+
+fn decoded_poster_cache() -> &'static Mutex<DecodedPosterCache> {
+    static DECODED_POSTER_IMAGES: OnceLock<Mutex<DecodedPosterCache>> = OnceLock::new();
+    DECODED_POSTER_IMAGES.get_or_init(|| {
+        Mutex::new(DecodedPosterCache::new(
+            DECODED_POSTER_CACHE_MAX_ENTRIES,
+            DECODED_POSTER_CACHE_MAX_BYTES,
+        ))
+    })
+}
+
 /// Decodes JPEG/PNG bytes into a BGRA `RgbaImage` matching GPUI `RenderImage` pixel order.
 pub fn decode_image_bytes_to_bgra(bytes: &[u8]) -> Option<RgbaImage> {
     let img = image::load_from_memory(bytes).ok()?;
@@ -68,43 +189,84 @@ pub fn decode_image_bytes_to_bgra(bytes: &[u8]) -> Option<RgbaImage> {
     Some(rgba)
 }
 
-/// Decodes JPEG/PNG bytes into a GPUI BGRA `RenderImage`.
-pub fn decode_image_bytes_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+fn decode_image_bytes_with_size(bytes: &[u8]) -> Option<(Arc<RenderImage>, usize)> {
     let bgra = decode_image_bytes_to_bgra(bytes)?;
-    Some(Arc::new(RenderImage::new(vec![Frame::new(bgra)])))
+    let byte_len = bgra.as_raw().len();
+    Some((Arc::new(RenderImage::new(vec![Frame::new(bgra)])), byte_len))
 }
 
-/// Returns a GPUI `ImageSource` for a cached image path, transparently decrypting
-/// `.msenc` files via an in-memory decoded `RenderImage` cache.
+/// Decodes JPEG/PNG bytes into a GPUI BGRA `RenderImage`.
+pub fn decode_image_bytes_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    decode_image_bytes_with_size(bytes).map(|(img, _)| img)
+}
+
+fn read_poster_file_bytes(app_data_dir: &Path, path: &Path) -> Option<Vec<u8>> {
+    if media_shack_core::cache_crypto::is_encrypted_path(path) {
+        media_shack_core::cache_crypto::read_cache_file_bytes(app_data_dir, path).ok()
+    } else {
+        std::fs::read(path).ok()
+    }
+}
+
+/// Decodes a cached poster file (plain `.jpg` or encrypted `.msenc`) on a background thread
+/// and inserts the resulting `RenderImage` into the bounded LRU cache so scrolling displays
+/// thumbnails immediately without waiting for on-paint decoding.
+pub fn predecode_cached_image_path(app_data_dir: &Path, path: &Path) -> bool {
+    if let Ok(guard) = decoded_poster_cache().lock() {
+        if guard.contains(path) {
+            return true;
+        }
+    }
+    let Some(bytes) = read_poster_file_bytes(app_data_dir, path) else {
+        return false;
+    };
+    let Some((rendered, byte_len)) = decode_image_bytes_with_size(&bytes) else {
+        return false;
+    };
+    if let Ok(mut guard) = decoded_poster_cache().lock() {
+        guard.insert(path.to_path_buf(), rendered, byte_len);
+    }
+    true
+}
+
+/// Returns `true` if `path` is already decoded in the in-memory poster LRU cache.
+pub fn is_cached_image_decoded(path: &Path) -> bool {
+    decoded_poster_cache()
+        .lock()
+        .map(|guard| guard.contains(path))
+        .unwrap_or(false)
+}
+
+/// Evicts a single poster path from the decoded in-memory LRU cache (e.g. on retry or replacement).
+pub fn evict_decoded_image_path(path: &Path) {
+    if let Ok(mut guard) = decoded_poster_cache().lock() {
+        guard.remove(path);
+    }
+}
+
+/// Clears all decoded posters from the in-memory LRU cache.
+pub fn clear_decoded_image_cache() {
+    if let Ok(mut guard) = decoded_poster_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// Returns a GPUI `ImageSource` for a cached image path.
+/// Uses the in-memory decoded `RenderImage` LRU cache for both plain `.jpg` and encrypted `.msenc`
+/// files so background-predecoded thumbnails paint immediately on scroll.
 pub fn cached_image_source(app_data_dir: &Path, path: PathBuf) -> ImageSource {
+    if let Ok(mut guard) = decoded_poster_cache().lock() {
+        if let Some(existing) = guard.get(&path) {
+            return ImageSource::Render(existing);
+        }
+    }
     if !media_shack_core::cache_crypto::is_encrypted_path(&path) {
         return ImageSource::from(path);
     }
-    static DECODED_ENC_IMAGES: OnceLock<
-        Mutex<(HashMap<PathBuf, Arc<RenderImage>>, std::collections::VecDeque<PathBuf>)>,
-    > = OnceLock::new();
-    let cache = DECODED_ENC_IMAGES.get_or_init(|| {
-        Mutex::new((HashMap::new(), std::collections::VecDeque::new()))
-    });
-    if let Ok(guard) = cache.lock() {
-        if let Some(existing) = guard.0.get(&path) {
-            return ImageSource::Render(existing.clone());
-        }
-    }
     if let Ok(bytes) = media_shack_core::cache_crypto::read_cache_file_bytes(app_data_dir, &path) {
-        if let Some(rendered) = decode_image_bytes_to_render_image(&bytes) {
-            if let Ok(mut guard) = cache.lock() {
-                if !guard.0.contains_key(&path) {
-                    while guard.0.len() >= 512 {
-                        if let Some(oldest) = guard.1.pop_front() {
-                            guard.0.remove(&oldest);
-                        } else {
-                            break;
-                        }
-                    }
-                    guard.1.push_back(path.clone());
-                }
-                guard.0.insert(path, rendered.clone());
+        if let Some((rendered, byte_len)) = decode_image_bytes_with_size(&bytes) {
+            if let Ok(mut guard) = decoded_poster_cache().lock() {
+                guard.insert(path, rendered.clone(), byte_len);
             }
             return ImageSource::Render(rendered);
         }
@@ -195,6 +357,22 @@ fn decode_base64_str(input: &str) -> Result<Vec<u8>, ()> {
 impl Backend {
     pub fn image_source_for_path(&self, path: PathBuf) -> ImageSource {
         cached_image_source(&self.app_data_dir, path)
+    }
+
+    pub fn predecode_poster_path(&self, path: &Path) -> bool {
+        predecode_cached_image_path(&self.app_data_dir, path)
+    }
+
+    pub fn is_poster_decoded(&self, path: &Path) -> bool {
+        is_cached_image_decoded(path)
+    }
+
+    pub fn evict_decoded_poster_path(&self, path: &Path) {
+        evict_decoded_image_path(path);
+    }
+
+    pub fn clear_decoded_poster_cache(&self) {
+        clear_decoded_image_cache();
     }
 
     // =========================================================================
@@ -2668,5 +2846,72 @@ mod tests {
             "last-frame seek must return fresh differing pixels"
         );
         grabber.release();
+    }
+
+    #[test]
+    fn decoded_poster_cache_enforces_lru_entry_and_byte_caps() {
+        let make_img = || {
+            let rgba = RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+            Arc::new(RenderImage::new(vec![Frame::new(rgba)]))
+        };
+
+        // Entry cap: promote a via get() so b is evicted when d is inserted.
+        let mut cache = DecodedPosterCache::new(3, 10_000);
+        let a = PathBuf::from("/tmp/poster-a.jpg");
+        let b = PathBuf::from("/tmp/poster-b.jpg");
+        let c = PathBuf::from("/tmp/poster-c.jpg");
+        let d = PathBuf::from("/tmp/poster-d.jpg");
+        cache.insert(a.clone(), make_img(), 100);
+        cache.insert(b.clone(), make_img(), 100);
+        cache.insert(c.clone(), make_img(), 100);
+        assert!(cache.get(&a).is_some());
+        cache.insert(d.clone(), make_img(), 100);
+        assert!(cache.contains(&a), "recently accessed entry should stay");
+        assert!(!cache.contains(&b), "least recently used entry should evict");
+        assert!(cache.contains(&c));
+        assert!(cache.contains(&d));
+        assert_eq!(cache.total_bytes, 300);
+
+        // Byte cap: inserting a large item evicts older entries until total_bytes <= max_bytes.
+        let mut byte_cache = DecodedPosterCache::new(10, 250);
+        byte_cache.insert(a.clone(), make_img(), 100);
+        byte_cache.insert(b.clone(), make_img(), 100);
+        byte_cache.insert(c.clone(), make_img(), 100);
+        assert!(!byte_cache.contains(&a), "oldest entry evicted to respect max_bytes");
+        assert!(byte_cache.contains(&b));
+        assert!(byte_cache.contains(&c));
+        assert_eq!(byte_cache.total_bytes, 200);
+
+        assert!(byte_cache.remove(&b));
+        assert_eq!(byte_cache.total_bytes, 100);
+        byte_cache.clear();
+        assert_eq!(byte_cache.total_bytes, 0);
+        assert!(!byte_cache.contains(&c));
+    }
+
+    #[test]
+    fn predecode_cached_image_path_populates_render_image_and_evicts_cleanly() {
+        let tmp = TestTempDir::new();
+        let poster_path = tmp.path().join("sample_poster.jpg");
+        let pixels = image::RgbImage::from_fn(32, 18, |x, y| {
+            image::Rgb([(x * 7) as u8, (y * 11) as u8, 128])
+        });
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85)
+            .encode_image(&pixels)
+            .expect("encode test jpeg");
+        std::fs::write(&poster_path, &bytes).expect("write test poster");
+
+        evict_decoded_image_path(&poster_path);
+        assert!(!is_cached_image_decoded(&poster_path));
+        assert!(predecode_cached_image_path(tmp.path(), &poster_path));
+        assert!(is_cached_image_decoded(&poster_path));
+        assert!(matches!(
+            cached_image_source(tmp.path(), poster_path.clone()),
+            ImageSource::Render(_)
+        ));
+
+        evict_decoded_image_path(&poster_path);
+        assert!(!is_cached_image_decoded(&poster_path));
     }
 }

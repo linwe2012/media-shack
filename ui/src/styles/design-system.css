@@ -82,7 +82,7 @@
 .btn.btn-primary,
 .btn.btn-accent {
   background: var(--accent-solid, var(--accent));
-  border-color: var(--accent-solid, var(--accent));
+  border-color: transparent;
   color: var(--accent-solid-text, var(--accent-fg));
   font-weight: 600;
 }
@@ -90,7 +90,7 @@
 .btn.btn-primary:hover:not(:disabled),
 .btn.btn-accent:hover:not(:disabled) {
   background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  border-color: transparent;
 }
 
 .btn.btn-secondary {
@@ -117,17 +117,18 @@
 
 .btn.btn-accent-soft {
   background: var(--accent-soft, color-mix(in srgb, var(--accent-solid, var(--accent)) 14%, transparent));
-  border-color: var(--accent-border, color-mix(in srgb, var(--accent-solid, var(--accent)) 36%, transparent));
+  border-color: var(--accent-border, var(--accent));
   color: var(--accent-text, var(--accent));
 }
 
 .btn.btn-accent-soft:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-solid, var(--accent)) 22%, transparent);
   border-color: var(--accent-solid, var(--accent));
 }
 
 .btn.btn-warn {
   background: var(--warn);
-  border-color: var(--warn);
+  border-color: transparent;
   color: #141414;
   font-weight: 600;
 }
@@ -138,7 +139,7 @@
 
 .btn.btn-danger {
   background: var(--danger, var(--err));
-  border-color: var(--danger, var(--err));
+  border-color: transparent;
   color: #ffffff;
   font-weight: 600;
 }
@@ -267,7 +268,7 @@
 .ui-slider-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -279,9 +280,30 @@
   font-size: 12px;
 }
 
+.ui-slider-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ui-slider-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .ui-slider-label {
-  color: var(--muted, var(--text-muted));
+  color: var(--text);
   font-weight: 500;
+}
+
+.ui-slider-tier {
+  color: var(--muted, var(--text-muted));
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 .ui-slider-val {
@@ -290,21 +312,82 @@
   font-variant-numeric: tabular-nums;
 }
 
+.ui-slider-val-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 38px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg, var(--surface));
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.ui-slider-track-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 18px;
+  width: 100%;
+}
+
+.ui-slider-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-3, var(--border));
+  pointer-events: none;
+}
+
+.ui-slider-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  background: var(--accent-solid, var(--accent));
+}
+
+.ui-slider-dot {
+  position: absolute;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: color-mix(in srgb, var(--muted, var(--text-muted)) 62%, transparent);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.ui-slider-dot.is-filled {
+  background: color-mix(in srgb, #ffffff 68%, var(--accent-solid, var(--accent)));
+}
+
 .ui-slider {
   -webkit-appearance: none;
   appearance: none;
+  position: absolute;
+  inset: 0;
   width: 100%;
-  height: 5px;
-  border-radius: 999px;
-  background: linear-gradient(
-    to right,
-    var(--accent-solid, var(--accent)) 0%,
-    var(--accent-solid, var(--accent)) var(--range-pct, 0%),
-    var(--surface-3, var(--border)) var(--range-pct, 0%),
-    var(--surface-3, var(--border)) 100%
-  );
+  height: 100%;
+  margin: 0;
+  background: transparent;
   outline: none;
-  margin: 6px 0;
+  z-index: 2;
+  cursor: pointer;
+}
+
+.ui-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  background: transparent;
 }
 
 .ui-slider::-webkit-slider-thumb {
@@ -312,10 +395,11 @@
   appearance: none;
   width: 15px;
   height: 15px;
+  margin-top: -4.5px;
   border-radius: 50%;
   background: #ffffff;
   border: 2px solid var(--accent-solid, var(--accent));
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
   transition: transform 100ms ease;
 }
 
@@ -326,6 +410,90 @@
 .ui-slider:disabled {
   opacity: 0.45;
   cursor: not-allowed;
+}
+
+.ui-slider-markers {
+  position: relative;
+  width: 100%;
+  height: 22px;
+}
+
+.ui-slider-marker {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  height: 21px;
+  min-width: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted, var(--text-muted));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.ui-slider-marker.is-start {
+  transform: translate(0, -50%);
+}
+
+.ui-slider-marker.is-end {
+  transform: translate(-100%, -50%);
+}
+
+.ui-slider-marker:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
+.ui-slider-marker.active {
+  background: var(--surface-3, color-mix(in srgb, var(--text) 12%, var(--surface-2)));
+  border-color: var(--border-strong);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ui-slider-end-label {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: color-mix(in srgb, var(--muted, var(--text-muted)) 72%, transparent);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  cursor: default;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.ui-slider-end-label:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+
+.ui-slider-end-label.active {
+  background: var(--surface-3, color-mix(in srgb, var(--text) 12%, var(--surface-2)));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ui-slider-hints {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--muted, var(--text-muted));
+  margin-top: -2px;
 }
 
 .ui-slider-presets {
@@ -619,18 +787,18 @@
 
 .ui-badge.ui-badge-ok {
   background: color-mix(in srgb, var(--ok) 15%, transparent);
-  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
   color: var(--ok);
 }
 
 .ui-badge.ui-badge-warn {
   background: color-mix(in srgb, var(--warn) 15%, transparent);
-  border-color: color-mix(in srgb, var(--warn) 34%, transparent);
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
   color: var(--warn);
 }
 
 .ui-badge.ui-badge-danger {
   background: color-mix(in srgb, var(--danger, var(--err)) 15%, transparent);
-  border-color: color-mix(in srgb, var(--danger, var(--err)) 36%, transparent);
+  border-color: color-mix(in srgb, var(--danger, var(--err)) 35%, transparent);
   color: var(--danger, var(--err));
 }

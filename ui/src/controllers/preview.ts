@@ -32,6 +32,102 @@ export interface PreviewController {
 
 export function createPreviewController(ctx: AppContext): PreviewController {
   let explorePosterRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  const MAX_PRELOADED_POSTER_IMAGES = 256;
+  const POSTER_PRELOAD_CONCURRENCY = 2;
+  const POSTER_PRELOAD_PACING_MS = 35;
+  const preloadedPosterImages = new Map<string, HTMLImageElement>();
+  let posterPreloadGen = 0;
+  let posterPreloadQueue: string[] = [];
+  const posterPreloadQueuedUrls = new Set<string>();
+  let posterPreloadInFlight = 0;
+  let posterPreloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function touchPreloadedPoster(url: string, img: HTMLImageElement): void {
+    if (preloadedPosterImages.has(url)) {
+      preloadedPosterImages.delete(url);
+    }
+    preloadedPosterImages.set(url, img);
+    while (preloadedPosterImages.size > MAX_PRELOADED_POSTER_IMAGES) {
+      const oldestKey = preloadedPosterImages.keys().next().value;
+      if (oldestKey === undefined) break;
+      preloadedPosterImages.delete(oldestKey);
+    }
+  }
+
+  function resetPosterPreloadQueue(): void {
+    posterPreloadGen += 1;
+    posterPreloadQueue = [];
+    posterPreloadQueuedUrls.clear();
+    if (posterPreloadTimer !== null) {
+      clearTimeout(posterPreloadTimer);
+      posterPreloadTimer = null;
+    }
+  }
+
+  function schedulePosterPreloadPump(gen: number): void {
+    if (gen !== posterPreloadGen || posterPreloadTimer !== null) return;
+    posterPreloadTimer = setTimeout(() => {
+      posterPreloadTimer = null;
+      pumpPosterPreload(gen);
+    }, POSTER_PRELOAD_PACING_MS);
+  }
+
+  function pumpPosterPreload(gen: number): void {
+    if (typeof Image === "undefined") return;
+    if (gen !== posterPreloadGen) return;
+    if (!tasksView.policy.previews_enabled || tasksView.policy.previews_paused) {
+      resetPosterPreloadQueue();
+      return;
+    }
+    while (posterPreloadInFlight < POSTER_PRELOAD_CONCURRENCY && posterPreloadQueue.length > 0) {
+      const url = posterPreloadQueue.shift()!;
+      posterPreloadQueuedUrls.delete(url);
+      if (preloadedPosterImages.has(url)) continue;
+      posterPreloadInFlight += 1;
+      const img = new Image();
+      img.decoding = "async";
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        posterPreloadInFlight = Math.max(0, posterPreloadInFlight - 1);
+        if (ok && gen === posterPreloadGen) {
+          touchPreloadedPoster(url, img);
+        }
+        if (gen === posterPreloadGen && posterPreloadQueue.length > 0) {
+          schedulePosterPreloadPump(gen);
+        }
+      };
+      img.onload = () => {
+        if (typeof img.decode === "function") {
+          img.decode().then(() => finish(true), () => finish(true));
+        } else {
+          finish(true);
+        }
+      };
+      img.onerror = () => finish(false);
+      img.src = url;
+    }
+  }
+
+  function enqueuePosterPreload(jobId: string, prioritize = false): void {
+    if (!jobId || typeof Image === "undefined") return;
+    if (!tasksView.policy.previews_enabled || tasksView.policy.previews_paused) return;
+    const url = jobPosterUrl(jobId);
+    if (preloadedPosterImages.has(url) || posterPreloadQueuedUrls.has(url)) return;
+    if (posterPreloadQueue.length >= MAX_PRELOADED_POSTER_IMAGES) {
+      if (!prioritize) return;
+      const dropped = posterPreloadQueue.pop();
+      if (dropped) posterPreloadQueuedUrls.delete(dropped);
+    }
+    posterPreloadQueuedUrls.add(url);
+    if (prioritize) {
+      posterPreloadQueue.unshift(url);
+    } else {
+      posterPreloadQueue.push(url);
+    }
+    pumpPosterPreload(posterPreloadGen);
+  }
 
   function jobPosterUrl(jobId: string): string {
     const rev = ctx.posterRevByJob.get(jobId) ?? ctx.getPosterRev();
@@ -44,7 +140,9 @@ export function createPreviewController(ctx: AppContext): PreviewController {
     const nextRev = Math.max(ctx.getPosterRev(), ctx.posterRevByJob.get(jobId) ?? 0) + 1;
     ctx.posterRevByJob.set(jobId, nextRev);
     ctx.setEncodeRowsCache(null);
-    encodeState.rowsController?.updateRow(jobId, { posterUrl: jobPosterUrl(jobId), posterError: null });
+    const nextUrl = jobPosterUrl(jobId);
+    encodeState.rowsController?.updateRow(jobId, { posterUrl: nextUrl, posterError: null });
+    enqueuePosterPreload(jobId, true);
     const q = ctx.activeQueue();
     if (q && activeMode(q) === "explore" && ctx.getExploreViewMode() !== "stats") {
       if (!explorePosterRefreshTimer) {
@@ -124,12 +222,22 @@ export function createPreviewController(ctx: AppContext): PreviewController {
       || (q != null && activeMode(q) === "explore");
     if (!needsPosters || !tasksView.policy.previews_enabled || tasksView.policy.previews_paused) {
       ctx.setLastWarmedPosterTabSig("");
+      resetPosterPreloadQueue();
       return;
     }
     if (!q || jobs.length === 0) return;
     const sig = `${q.id}:${jobs.length}`;
     if (sig === ctx.getLastWarmedPosterTabSig()) return;
     ctx.setLastWarmedPosterTabSig(sig);
+    resetPosterPreloadQueue();
+    let enqueued = 0;
+    for (const job of jobs) {
+      if (!job.source_path || job.source_path.startsWith("mock://")) continue;
+      if (ctx.posterErrorByJob.has(job.id)) continue;
+      enqueuePosterPreload(job.id, false);
+      enqueued += 1;
+      if (enqueued >= MAX_PRELOADED_POSTER_IMAGES) break;
+    }
     void ctx.invoke("warm_tab_posters", { queueId: q.id }).catch(() => {});
   }
 

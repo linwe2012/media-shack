@@ -4,8 +4,11 @@ use crate::models::{
     ContainerFormat, DenoiseFilter, EncodeRecipe, PresetFamily, PresetVariant, VideoCodec,
     VideoTransform,
 };
-use crate::ui::app_shell::MediaShackApp;
-use crate::ui::components::{lucide_icon, modal_backdrop, modal_btn, modal_scroll_region, render_toggle_pill};
+use crate::ui::app_shell::{crf_markers_for_codec, MediaShackApp};
+use crate::ui::components::{
+    lucide_icon, modal_backdrop, modal_btn, modal_scroll_region, render_toggle_pill,
+    slider_marker_row, slider_value_pill, SliderPreset, SliderScale,
+};
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
@@ -49,7 +52,56 @@ fn apply_recipe_codec_or_variant_defaults(recipe: &mut EncodeRecipe) {
     *recipe = base;
 }
 
+fn je_crf_tier(crf: u32, is_av1: bool) -> &'static str {
+    if is_av1 {
+        if crf <= 24 {
+            "Archival"
+        } else if crf <= 29 {
+            "Balanced"
+        } else if crf <= 34 {
+            "Compact"
+        } else {
+            "Small"
+        }
+    } else if crf <= 18 {
+        "Archival"
+    } else if crf <= 21 {
+        "Balanced"
+    } else if crf <= 24 {
+        "Compact"
+    } else {
+        "Small"
+    }
+}
+
+fn je_fgs_tier(val: u8) -> &'static str {
+    match val {
+        0 => "Off",
+        1..=8 => "Subtle",
+        9..=18 => "Film",
+        19..=35 => "Heavy",
+        _ => "Extreme",
+    }
+}
+
 impl MediaShackApp {
+    pub(in crate::ui) fn sync_job_edit_sliders(&mut self, cx: &mut Context<Self>) {
+        let r = self.transcode.job_edit_recipe.clone();
+        let is_av1 = r.codec == VideoCodec::Av1;
+        let max_c = r.codec.crf_range().1 as f32;
+        let cur_crf = r.crf as f32;
+        let cur_fgs = r.film_grain.unwrap_or(0) as f32;
+        self.transcode.syncing_setup_controls = true;
+        self.transcode.job_edit_crf_slider.update(cx, |st, cx| {
+            st.set_scale_and_markers(SliderScale::Piecewise, crf_markers_for_codec(is_av1), cx);
+            st.set_range_and_value(0.0, max_c, cur_crf, cx);
+        });
+        self.transcode.job_edit_fgs_slider.update(cx, |st, cx| {
+            st.set_range_and_value(0.0, 50.0, cur_fgs, cx);
+        });
+        self.transcode.syncing_setup_controls = false;
+    }
+
     fn sync_job_edit_auto_dest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.transcode.job_edit_confirm_dup_requeue = false;
         if !self.transcode.job_edit_auto_dest || self.transcode.job_edit_source_path.is_empty() {
@@ -858,6 +910,7 @@ impl MediaShackApp {
                                                                                     flags, window, cx,
                                                                                 );
                                                                             });
+                                                                        this.sync_job_edit_sliders(cx);
                                                                         this.sync_job_edit_auto_dest(
                                                                             window, cx,
                                                                         );
@@ -1146,6 +1199,7 @@ impl MediaShackApp {
                                                                     apply_recipe_codec_or_variant_defaults(
                                                                         &mut this.transcode.job_edit_recipe,
                                                                     );
+                                                                    this.sync_job_edit_sliders(cx);
                                                                     this.sync_job_edit_auto_dest(window, cx);
                                                                     cx.notify();
                                                                 })),
@@ -1188,6 +1242,7 @@ impl MediaShackApp {
                                                                         apply_recipe_codec_or_variant_defaults(
                                                                             &mut this.transcode.job_edit_recipe,
                                                                         );
+                                                                        this.sync_job_edit_sliders(cx);
                                                                         this.sync_job_edit_auto_dest(window, cx);
                                                                         cx.notify();
                                                                     })),
@@ -1204,6 +1259,7 @@ impl MediaShackApp {
                                                                         apply_recipe_codec_or_variant_defaults(
                                                                             &mut this.transcode.job_edit_recipe,
                                                                         );
+                                                                        this.sync_job_edit_sliders(cx);
                                                                         this.sync_job_edit_auto_dest(window, cx);
                                                                         cx.notify();
                                                                     })),
@@ -1272,6 +1328,7 @@ impl MediaShackApp {
                                                                         apply_recipe_codec_or_variant_defaults(
                                                                             &mut this.transcode.job_edit_recipe,
                                                                         );
+                                                                        this.sync_job_edit_sliders(cx);
                                                                         this.sync_job_edit_auto_dest(window, cx);
                                                                         cx.notify();
                                                                     })),
@@ -1288,6 +1345,7 @@ impl MediaShackApp {
                                                                         apply_recipe_codec_or_variant_defaults(
                                                                             &mut this.transcode.job_edit_recipe,
                                                                         );
+                                                                        this.sync_job_edit_sliders(cx);
                                                                         this.sync_job_edit_auto_dest(window, cx);
                                                                         cx.notify();
                                                                     })),
@@ -1303,76 +1361,106 @@ impl MediaShackApp {
                                                         "Lower = higher quality & larger file · Start at 20"
                                                     },
                                                     false,
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .flex_shrink_0()
-                                                        .child(modal_btn(
-                                                            "je-crf-dec5",
-                                                            "−5",
-                                                            false,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                this.transcode.job_edit_confirm_dup_requeue = false;
-                                                                this.transcode.job_edit_recipe.crf =
-                                                                    this.transcode
-                                                                        .job_edit_recipe
-                                                                        .crf
-                                                                        .saturating_sub(5)
-                                                                        .max(crf_min);
-                                                                cx.notify();
-                                                            }),
-                                                        ))
-                                                        .child(modal_btn(
-                                                            "je-crf-dec",
-                                                            "−1",
-                                                            false,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                this.transcode.job_edit_confirm_dup_requeue = false;
-                                                                this.transcode.job_edit_recipe.crf =
-                                                                    this.transcode
-                                                                        .job_edit_recipe
-                                                                        .crf
-                                                                        .saturating_sub(1)
-                                                                        .max(crf_min);
-                                                                cx.notify();
-                                                            }),
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .min_w(px(54.0))
-                                                                .flex()
-                                                                .justify_center()
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(Palette::accent_text())
-                                                                .child(format!("CRF {}", r.crf)),
-                                                        )
-                                                        .child(modal_btn(
-                                                            "je-crf-inc",
-                                                            "+1",
-                                                            false,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                this.transcode.job_edit_confirm_dup_requeue = false;
-                                                                this.transcode.job_edit_recipe.crf =
-                                                                    (this.transcode.job_edit_recipe.crf + 1)
-                                                                        .min(crf_max);
-                                                                cx.notify();
-                                                            }),
-                                                        ))
-                                                        .child(modal_btn(
-                                                            "je-crf-inc5",
-                                                            "+5",
-                                                            false,
-                                                            cx.listener(move |this, _, _, cx| {
-                                                                this.transcode.job_edit_confirm_dup_requeue = false;
-                                                                this.transcode.job_edit_recipe.crf =
-                                                                    (this.transcode.job_edit_recipe.crf + 5)
-                                                                        .min(crf_max);
-                                                                cx.notify();
-                                                            }),
-                                                        ))
-                                                        .into_any_element(),
+                                                    {
+                                                        const AV1_CRF_PRESETS: &[SliderPreset] = &[
+                                                            SliderPreset { label: "20", value: 20.0 },
+                                                            SliderPreset { label: "24", value: 24.0 },
+                                                            SliderPreset { label: "27", value: 27.0 },
+                                                            SliderPreset { label: "30", value: 30.0 },
+                                                            SliderPreset { label: "34", value: 34.0 },
+                                                        ];
+                                                        const HEVC_CRF_PRESETS: &[SliderPreset] = &[
+                                                            SliderPreset { label: "16", value: 16.0 },
+                                                            SliderPreset { label: "18", value: 18.0 },
+                                                            SliderPreset { label: "20", value: 20.0 },
+                                                            SliderPreset { label: "22", value: 22.0 },
+                                                            SliderPreset { label: "24", value: 24.0 },
+                                                        ];
+                                                        let crf_presets = if is_av1 {
+                                                            AV1_CRF_PRESETS
+                                                        } else {
+                                                            HEVC_CRF_PRESETS
+                                                        };
+                                                        let app_weak = cx.entity().downgrade();
+                                                        div()
+                                                            .w(px(330.0))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(5.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_end()
+                                                                    .gap(px(5.0))
+                                                                    .child(
+                                                                        div()
+                                                                            .mr(px(2.0))
+                                                                            .text_size(px(11.0))
+                                                                            .font_weight(FontWeight::MEDIUM)
+                                                                            .text_color(Palette::muted())
+                                                                            .child(je_crf_tier(r.crf, is_av1)),
+                                                                    )
+                                                                    .child(modal_btn(
+                                                                        "je-crf-dec",
+                                                                        "−",
+                                                                        false,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            this.transcode.job_edit_confirm_dup_requeue = false;
+                                                                            let next_crf = this
+                                                                                .transcode
+                                                                                .job_edit_recipe
+                                                                                .crf
+                                                                                .saturating_sub(1)
+                                                                                .max(crf_min);
+                                                                            this.transcode.job_edit_recipe.crf = next_crf;
+                                                                            this.transcode.job_edit_recipe.preset_name = None;
+                                                                            this.sync_job_edit_sliders(cx);
+                                                                            cx.notify();
+                                                                        }),
+                                                                    ))
+                                                                    .child(slider_value_pill(
+                                                                        None::<&str>,
+                                                                        r.crf.to_string(),
+                                                                    ))
+                                                                    .child(modal_btn(
+                                                                        "je-crf-inc",
+                                                                        "+",
+                                                                        false,
+                                                                        cx.listener(move |this, _, _, cx| {
+                                                                            this.transcode.job_edit_confirm_dup_requeue = false;
+                                                                            let next_crf = (this.transcode.job_edit_recipe.crf + 1)
+                                                                                .min(crf_max);
+                                                                            this.transcode.job_edit_recipe.crf = next_crf;
+                                                                            this.transcode.job_edit_recipe.preset_name = None;
+                                                                            this.sync_job_edit_sliders(cx);
+                                                                            cx.notify();
+                                                                        }),
+                                                                    )),
+                                                            )
+                                                            .child(self.transcode.job_edit_crf_slider.clone())
+                                                            .child(slider_marker_row(
+                                                                "je-crf",
+                                                                SliderScale::Piecewise,
+                                                                0.0,
+                                                                crf_max as f32,
+                                                                r.crf as f32,
+                                                                crf_presets,
+                                                                Some(if is_av1 { "63" } else { "51" }),
+                                                                move |val, _, cx| {
+                                                                    let _ = app_weak.update(cx, |this, cx| {
+                                                                        this.transcode.job_edit_confirm_dup_requeue = false;
+                                                                        this.transcode.job_edit_recipe.crf =
+                                                                            (val.round() as u32).clamp(crf_min, crf_max);
+                                                                        this.transcode.job_edit_recipe.preset_name = None;
+                                                                        this.sync_job_edit_sliders(cx);
+                                                                        cx.notify();
+                                                                    });
+                                                                },
+                                                            ))
+                                                            .into_any_element()
+                                                    },
                                                 ))
                                                 .child(setting_row(
                                                     "Encoding Effort".to_string(),
@@ -1594,36 +1682,53 @@ impl MediaShackApp {
                                                         },
                                                         "Models film grain separately to save bitrate on grainy footage",
                                                         false,
-                                                        div()
-                                                            .w(px(330.0))
-                                                            .flex_shrink_0()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(5.0))
-                                                            .child(seg_bar().children(
-                                                                [
-                                                                    (0u8, "Off"),
-                                                                    (4, "4"),
-                                                                    (8, "8"),
-                                                                    (15, "15"),
-                                                                    (25, "25"),
-                                                                    (40, "40"),
-                                                                ]
-                                                                .into_iter()
-                                                                .map(|(val, lbl)| {
-                                                                    seg_btn(
-                                                                        SharedString::from(format!("je-fgs-{val}")),
-                                                                        lbl,
-                                                                        fg_val == val,
-                                                                    )
-                                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                                        this.transcode.job_edit_confirm_dup_requeue = false;
-                                                                        this.transcode.job_edit_recipe.film_grain =
-                                                                            if val > 0 { Some(val) } else { None };
-                                                                        cx.notify();
-                                                                    }))
-                                                                }),
-                                                            ))
+                                                        {
+                                                            const FGS_PRESETS: &[SliderPreset] = &[
+                                                                SliderPreset { label: "Off", value: 0.0 },
+                                                                SliderPreset { label: "4", value: 4.0 },
+                                                                SliderPreset { label: "8", value: 8.0 },
+                                                                SliderPreset { label: "15", value: 15.0 },
+                                                                SliderPreset { label: "25", value: 25.0 },
+                                                                SliderPreset { label: "40", value: 40.0 },
+                                                            ];
+                                                            let app_weak = cx.entity().downgrade();
+                                                            div()
+                                                                .w(px(330.0))
+                                                                .flex_shrink_0()
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap(px(5.0))
+                                                                .child(
+                                                                    div()
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_end()
+                                                                        .child(slider_value_pill(
+                                                                            Some(je_fgs_tier(fg_val)),
+                                                                            fg_val.to_string(),
+                                                                        )),
+                                                                )
+                                                                .child(self.transcode.job_edit_fgs_slider.clone())
+                                                                .child(slider_marker_row(
+                                                                    "je-fgs",
+                                                                    SliderScale::Piecewise,
+                                                                    0.0,
+                                                                    50.0,
+                                                                    fg_val as f32,
+                                                                    FGS_PRESETS,
+                                                                    Some("50"),
+                                                                    move |val, _, cx| {
+                                                                        let _ = app_weak.update(cx, |this, cx| {
+                                                                            let v = (val.round() as u8).clamp(0, 50);
+                                                                            this.transcode.job_edit_confirm_dup_requeue = false;
+                                                                            this.transcode.job_edit_recipe.film_grain =
+                                                                                if v > 0 { Some(v) } else { None };
+                                                                            this.transcode.job_edit_recipe.preset_name = None;
+                                                                            this.sync_job_edit_sliders(cx);
+                                                                            cx.notify();
+                                                                        });
+                                                                    },
+                                                                ))
                                                             .when(fg_val > 0, |fg_box| {
                                                                 fg_box.child(
                                                                     div()
@@ -1660,7 +1765,8 @@ impl MediaShackApp {
                                                                         .child(render_toggle_pill(!pre_on && r.film_grain_denoise)),
                                                                 )
                                                             })
-                                                            .into_any_element(),
+                                                                .into_any_element()
+                                                        },
                                                     ))
                                                 })
                                                 .child(setting_row(

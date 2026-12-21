@@ -273,6 +273,7 @@ export function startPlatform() {
     confirmReplaceLarger: localStorage.getItem("ms_confirm_replace_larger") === "true",
     confirmReplaceLargerSessionMuted: false,
     replaceOriginalPermanentDelete: localStorage.getItem("ms_replace_original_permanent_delete") === "true",
+    quitOnCloseWhenIdle: localStorage.getItem("ms_quit_on_close_when_idle") !== "false",
     tableFontSize: Math.min(16, Math.max(9, Number(localStorage.getItem("ms_table_font_size")) || 11)),
   };
 
@@ -496,7 +497,7 @@ export function startPlatform() {
     } else {
       document.documentElement.removeAttribute("data-theme");
     }
-    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar, showInlinePreview: state.showInlinePreview, previewMuted: state.previewMuted, confirmReplaceOriginal: state.confirmReplaceOriginal, confirmReplaceOriginalSessionMuted: state.confirmReplaceOriginalSessionMuted, confirmReplaceLarger: state.confirmReplaceLarger, confirmReplaceLargerSessionMuted: state.confirmReplaceLargerSessionMuted, replaceOriginalPermanentDelete: state.replaceOriginalPermanentDelete, tableFontSize: state.tableFontSize });
+    updateSettingsView({ theme: state.theme as ThemeMode, autoUpdateCheck: state.autoUpdateCheck, showStatusBar: state.showStatusBar, showInlinePreview: state.showInlinePreview, previewMuted: state.previewMuted, confirmReplaceOriginal: state.confirmReplaceOriginal, confirmReplaceOriginalSessionMuted: state.confirmReplaceOriginalSessionMuted, confirmReplaceLarger: state.confirmReplaceLarger, confirmReplaceLargerSessionMuted: state.confirmReplaceLargerSessionMuted, replaceOriginalPermanentDelete: state.replaceOriginalPermanentDelete, quitOnCloseWhenIdle: state.quitOnCloseWhenIdle, tableFontSize: state.tableFontSize });
     if (currentAccent === "custom") applyCustomAccentVars(currentCustomHex);
     syncAccentTokens();
     syncAppIconTheme();
@@ -2446,6 +2447,7 @@ export function startPlatform() {
       confirmReplaceLarger: state.confirmReplaceLarger,
       confirmReplaceLargerSessionMuted: state.confirmReplaceLargerSessionMuted,
       replaceOriginalPermanentDelete: state.replaceOriginalPermanentDelete,
+      quitOnCloseWhenIdle: state.quitOnCloseWhenIdle,
       tableFontSize: state.tableFontSize,
       theme: state.theme as ThemeMode,
       accent: currentAccent,
@@ -2728,6 +2730,13 @@ export function startPlatform() {
     localStorage.setItem("ms_replace_original_permanent_delete", state.replaceOriginalPermanentDelete ? "true" : "false");
     updateSettingsView({
       replaceOriginalPermanentDelete: state.replaceOriginalPermanentDelete,
+    });
+  });
+  onAppEvent("ms-settings-quit-on-close-when-idle", ({ enabled }) => {
+    state.quitOnCloseWhenIdle = Boolean(enabled);
+    localStorage.setItem("ms_quit_on_close_when_idle", state.quitOnCloseWhenIdle ? "true" : "false");
+    updateSettingsView({
+      quitOnCloseWhenIdle: state.quitOnCloseWhenIdle,
     });
   });
   onAppEvent("ms-settings-interface-font", ({ font }) => {

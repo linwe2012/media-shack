@@ -10,6 +10,16 @@ use gpui_kit::component::{Sizable, Size as ComponentSize};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+fn fgs_tier(val: u8) -> &'static str {
+    match val {
+        0 => "Off",
+        1..=8 => "Subtle",
+        9..=18 => "Film",
+        19..=35 => "Heavy",
+        _ => "Extreme",
+    }
+}
+
 pub(in crate::ui) fn find_matching_preset<'a>(
     recipe: &EncodeRecipe,
     named_presets: &'a [NamedPreset],
@@ -276,52 +286,17 @@ impl MediaShackApp {
         card
             // AV1 Film Grain Synthesis (FGS)
             .when(is_av1, |d| {
+                const FGS_PRESETS: &[SliderPreset] = &[
+                    SliderPreset { label: "Off", value: 0.0 },
+                    SliderPreset { label: "4", value: 4.0 },
+                    SliderPreset { label: "8", value: 8.0 },
+                    SliderPreset { label: "15", value: 15.0 },
+                    SliderPreset { label: "25", value: 25.0 },
+                    SliderPreset { label: "40", value: 40.0 },
+                ];
                 let fg_val = recipe.film_grain.unwrap_or(0);
                 let fg_denoise = recipe.film_grain_denoise;
-                let fgs_presets: [(u8, &str); 6] = [
-                    (0, "Off"),
-                    (4, "4"),
-                    (8, "8"),
-                    (15, "15"),
-                    (25, "25"),
-                    (40, "40"),
-                ];
-                let fgs_step_btn = |id: &'static str, delta: i16, label: &'static str, cx: &mut Context<Self>| {
-                    let target_val = (fg_val as i16 + delta).clamp(0, 50) as u8;
-                    let disabled = target_val == fg_val;
-                    div()
-                        .id(id)
-                        .px(px(5.0))
-                        .py(px(1.5))
-                        .rounded(px(4.0))
-                        .bg(Palette::canvas())
-                        .border_1()
-                        .border_color(Palette::border())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if disabled {
-                            Palette::muted().opacity(0.45)
-                        } else {
-                            Palette::text()
-                        })
-                        .when(!disabled, |el| {
-                            el
-                                .hover(|s| s.bg(Palette::hover_bg()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mutate_active_tab_async(false, cx, |next| {
-                                        let cur = next.recipe.film_grain.unwrap_or(0) as i16;
-                                        let clamped = (cur + delta).clamp(0, 50) as u8;
-                                        next.recipe.film_grain = if clamped > 0 {
-                                            Some(clamped)
-                                        } else {
-                                            None
-                                        };
-                                        next.recipe.preset_name = None;
-                                    });
-                                }))
-                        })
-                        .child(label)
-                };
+                let app_weak = cx.entity().downgrade();
                 d.child(
                     div()
                         .flex()
@@ -349,54 +324,26 @@ impl MediaShackApp {
                                             cx,
                                         )),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(3.0))
-                                        .child(fgs_step_btn("fgs-dec-5", -5, "-5", cx))
-                                        .child(fgs_step_btn("fgs-dec-1", -1, "-", cx))
-                                        .child(
-                                            div()
-                                                .min_w(px(46.0))
-                                                .flex()
-                                                .justify_center()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if fg_val > 0 {
-                                                    Palette::accent_text()
-                                                } else {
-                                                    Palette::muted()
-                                                })
-                                                .child(if fg_val > 0 {
-                                                    format!("Lv {fg_val}")
-                                                } else {
-                                                    "Off".to_string()
-                                                }),
-                                        )
-                                        .child(fgs_step_btn("fgs-inc-1", 1, "+", cx))
-                                        .child(fgs_step_btn("fgs-inc-5", 5, "+5", cx)),
-                                ),
+                                .child(slider_value_pill(
+                                    Some(fgs_tier(fg_val)),
+                                    fg_val.to_string(),
+                                )),
                         )
-                        .child(seg_track().children(fgs_presets.into_iter().map(|(val, lbl)| {
-                            let on = fg_val == val;
-                            seg_option(
-                                SharedString::from(format!("fgs-opt-{val}")),
-                                lbl,
-                                on,
-                                true,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.mutate_active_tab_async(false, cx, |next| {
-                                        next.recipe.film_grain = if val > 0 {
-                                            Some(val)
-                                        } else {
-                                            None
-                                        };
-                                        next.recipe.preset_name = None;
-                                    });
-                                }),
-                            )
-                        })))
+                        .child(self.transcode.fgs_slider.clone())
+                        .child(slider_marker_row(
+                            "fgs-opt",
+                            SliderScale::Piecewise,
+                            0.0,
+                            50.0,
+                            fg_val as f32,
+                            FGS_PRESETS,
+                            Some("50"),
+                            move |val, _, cx| {
+                                let _ = app_weak.update(cx, |this, cx| {
+                                    this.set_active_tab_fgs(val.round() as u8, true, false, cx);
+                                });
+                            },
+                        ))
                         .when(fg_val > 0, |d| {
                             let pre_denoise_active = recipe.denoise_filter.is_active();
                             d.child(

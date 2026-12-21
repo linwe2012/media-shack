@@ -46,6 +46,7 @@ pub struct AppUiSettings {
     pub confirm_replace_original: bool,
     pub playground_tradeoff_open: bool,
     pub replace_original_permanent_delete: bool,
+    pub quit_on_close_when_idle: bool,
     pub confirm_replace_larger: bool,
     /// GPUI-specific preview player mode: "internal_mpv" | "external"
     pub preview_player: String,
@@ -84,6 +85,7 @@ impl Default for AppUiSettings {
             confirm_replace_original: true,
             playground_tradeoff_open: true,
             replace_original_permanent_delete: true,
+            quit_on_close_when_idle: true,
             confirm_replace_larger: true,
             preview_player: "internal_mpv".to_string(),
             table_font_size: 11,

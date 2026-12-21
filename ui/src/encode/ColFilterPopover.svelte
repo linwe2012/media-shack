@@ -1,6 +1,7 @@
 <script lang="ts">
   import { fitFilterPopover } from "./popover-position";
   import { encodeState } from "./encode-state.svelte";
+  import { Slider } from "../primitives";
 
   let popEl: HTMLDivElement | undefined = $state(undefined);
   let searchInputEl: HTMLInputElement | undefined = $state(undefined);
@@ -137,33 +138,24 @@
         </button>
       </div>
       <div style="margin-top:4px;">
-        <div class="setup-row-between" style="font-size:12px;margin-bottom:3px;">
-          <span class="muted">Threshold</span>
-          <strong id="col-pop-res-readout">{pop.readout}</strong>
-        </div>
-        <input
+        <Slider
           id="col-pop-res-slider"
-          type="range"
-          min="0"
-          max="2160"
-          step="60"
+          scale="piecewise"
+          min={0}
+          max={2160}
+          step={60}
           value={pop.resHeight}
-          style="width:100%;accent-color:var(--accent-solid);"
-          oninput={(e) => pop.onHeight(Number((e.currentTarget as HTMLInputElement).value || 0))}
-        />
-      </div>
-      <div class="inline-row" style="gap:4px;flex-wrap:wrap;margin-top:2px;">
-        {#each resSnaps as [rv, rlbl] (rv)}
-          <button
-            type="button"
-            class="pill-filter-btn"
-            class:active={pop.resHeight === rv}
-            style="font-size:11px;padding:2px 7px;"
-            onclick={() => pop.onHeight(rv)}
-          >
-            {rlbl}
-          </button>
-        {/each}
+          presets={resSnaps.map(([value, label]) => ({ value, label }))}
+          oninput={(v) => pop.onHeight(v)}
+          onchange={(v) => pop.onHeight(v)}
+        >
+          {#snippet headerLeft()}
+            <span class="muted" style="font-size:12px;">Threshold</span>
+          {/snippet}
+          {#snippet headerRight()}
+            <strong id="col-pop-res-readout" style="font-size:12px;">{pop.readout}</strong>
+          {/snippet}
+        </Slider>
       </div>
 
     {:else if pop.kind === "numeric_custom"}

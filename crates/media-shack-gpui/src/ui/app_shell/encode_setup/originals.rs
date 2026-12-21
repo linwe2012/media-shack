@@ -1,5 +1,6 @@
 use super::super::MediaShackApp;
 use crate::models::{CleanupPolicy, QueueTab};
+use crate::ui::components::toggles::switch_row;
 use crate::ui::components::*;
 use crate::ui::theme::Palette;
 use gpui_kit::prelude::FluentBuilder;
@@ -110,14 +111,14 @@ impl MediaShackApp {
                     .flex_col()
                     .gap(px(6.0))
                     .child(
-                        div()
-                            .id("toggle-min-savings")
+                        switch_row(
+                            "toggle-min-savings",
+                            "Minimum savings guardrail",
+                            tab.min_savings_enabled,
+                            true,
+                        )
                             .w_full()
                             .min_w_0()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_active_tab_async(false, cx, |next| {
                                     next.min_savings_enabled = !next.min_savings_enabled;
@@ -356,14 +357,14 @@ impl MediaShackApp {
                             .flex_col()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .id("toggle-early-abort")
+                                switch_row(
+                                    "toggle-early-abort",
+                                    "Early abort low-savings encode",
+                                    tab.output_config.early_abort_enabled,
+                                    true,
+                                )
                                     .w_full()
                                     .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(10.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.mutate_active_tab_async(false, cx, |next| {
                                             next.output_config.early_abort_enabled =

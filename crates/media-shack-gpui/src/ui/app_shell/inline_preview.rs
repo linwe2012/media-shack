@@ -199,7 +199,11 @@ impl MediaShackApp {
                                 .to_string(),
                         );
                     }
-                    backend.warm_poster_for_source_result(&sp, duration_secs)
+                    let res = backend.warm_poster_for_source_result(&sp, duration_secs);
+                    if let Ok(ref path) = res {
+                        backend.predecode_poster_path(path);
+                    }
+                    res
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -276,7 +280,9 @@ impl MediaShackApp {
         self.preview.preview_frame_path = None;
         self.preview.poster_retry_after.remove(&source_path);
         self.preview.poster_error_by_source.remove(&source_path);
-        self.preview.poster_cache_paths.remove(&source_path);
+        if let Some(old_path) = self.preview.poster_cache_paths.remove(&source_path) {
+            self.backend.evict_decoded_poster_path(&old_path);
+        }
         if self.preview.preview_time_secs > 0.05 {
             self.load_inline_preview_frame(job_id, source_path, self.preview.preview_time_secs, cx);
         } else {
@@ -299,14 +305,22 @@ impl MediaShackApp {
         }
         self.preview.poster_retry_after.remove(&source_path);
         self.preview.poster_error_by_source.remove(&source_path);
-        self.preview.poster_cache_paths.remove(&source_path);
+        if let Some(old_path) = self.preview.poster_cache_paths.remove(&source_path) {
+            self.backend.evict_decoded_poster_path(&old_path);
+        }
         self.preview.poster_inflight_keys.insert(source_path.clone());
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let sp_bg = source_path.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move { backend.warm_poster_for_source_result(&sp_bg, duration_secs) })
+                .spawn(async move {
+                    let res = backend.warm_poster_for_source_result(&sp_bg, duration_secs);
+                    if let Ok(ref path) = res {
+                        backend.predecode_poster_path(path);
+                    }
+                    res
+                })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.preview.poster_inflight_keys.remove(&source_path);

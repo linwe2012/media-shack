@@ -3470,7 +3470,14 @@ export function startApp() {
     try {
       const busy = await invoke<boolean>("check_close_status");
       const suspendedCount = await invoke<number>("get_suspended_job_count").catch(() => 0);
-      if (!busy && suspendedCount === 0) { forceAllowClose = true; return tauriWindow.getCurrentWindow().close(); }
+      if (!busy && suspendedCount === 0) {
+        if (settingsView.quitOnCloseWhenIdle) {
+          await invoke("stop_and_quit");
+          return;
+        }
+        forceAllowClose = true;
+        return tauriWindow.getCurrentWindow().close();
+      }
       const modalTitle = suspendedCount > 0 ? "Suspended Tasks Will Restart" : "Encoding Still in Progress";
       const modalBody: ModalBody = {
         kind: "message",

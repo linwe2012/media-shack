@@ -2,6 +2,28 @@
   import { tasksView, taskName, canControlTask, isLiveTask, isPreviewConversion, taskPercent } from './tasks-view.svelte';
   import type { ResourceBudgets } from './tasks-view.svelte';
   import { emitAppEvent as emit } from './chrome/events';
+  import { Slider, SwitchRow, type SliderPreset } from './primitives';
+
+  const CPU_PRESETS: SliderPreset[] = [
+    { value: 1, label: '1' },
+    { value: 4, label: '4' },
+    { value: 8, label: '8' },
+    { value: 16, label: '16' },
+    { value: 32, label: '32' },
+  ];
+  const IO_PRESETS: SliderPreset[] = [
+    { value: 1, label: '1' },
+    { value: 2, label: '2' },
+    { value: 4, label: '4' },
+    { value: 8, label: '8' },
+  ];
+  const CACHE_PRESETS: SliderPreset[] = [
+    { value: 256, label: '256M' },
+    { value: 1024, label: '1G' },
+    { value: 4096, label: '4G' },
+    { value: 8192, label: '8G' },
+    { value: 16384, label: '16G' },
+  ];
 
   function saveBudgets(budgets: ResourceBudgets): void {
     emit('ms-tasks-save-budgets', { budgets: { ...budgets } });
@@ -44,68 +66,69 @@
           Visual cache: {bytes(tasksView.cache.total_bytes)} / {bytes(tasksView.cache.budget_bytes)} ({tasksView.cache.file_count} files)
         </div>
       </div>
-      <label class="toggle-inline" style="font-size:12px;">
-        <input
-          id="b-throttle"
-          type="checkbox"
-          bind:checked={tasksView.budgets.throttle_analysis_while_transcoding}
-          onchange={() => saveBudgets(tasksView.budgets!)}
-        />
-        <span>Pause analysis while transcoding</span>
-      </label>
+      <SwitchRow
+        id="b-throttle"
+        variant="row"
+        title="Pause analysis while transcoding"
+        checked={tasksView.budgets.throttle_analysis_while_transcoding}
+        onchange={(checked) => {
+          tasksView.budgets!.throttle_analysis_while_transcoding = checked;
+          saveBudgets(tasksView.budgets!);
+        }}
+      />
     </div>
 
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;">
-      <label style="display:flex;flex-direction:column;gap:5px;">
-        <div class="inline-row" style="justify-content:space-between;font-size:12px;">
-          <span>CPU Workers</span>
-          <strong class="tabular-nums">{tasksView.budgets.cpu_workers}</strong>
-        </div>
-        <input
+      <div style="display:flex;flex-direction:column;gap:5px;">
+        <Slider
           id="b-cpu"
-          type="range"
-          min="1"
-          max="32"
-          step="1"
-          bind:value={tasksView.budgets.cpu_workers}
-          onchange={() => saveBudgets(tasksView.budgets!)}
+          label="CPU Workers"
+          valueDisplay={String(tasksView.budgets.cpu_workers)}
+          scale="piecewise"
+          min={1}
+          max={32}
+          step={1}
+          value={tasksView.budgets.cpu_workers}
+          presets={CPU_PRESETS}
+          oninput={(v) => { tasksView.budgets!.cpu_workers = v; }}
+          onchange={(v) => { tasksView.budgets!.cpu_workers = v; saveBudgets(tasksView.budgets!); }}
         />
         <span class="muted" style="font-size:10.5px;">Duplicate scan &amp; catalog analysis threads</span>
-      </label>
+      </div>
 
-      <label style="display:flex;flex-direction:column;gap:5px;">
-        <div class="inline-row" style="justify-content:space-between;font-size:12px;">
-          <span>Disk I/O Concurrency</span>
-          <strong class="tabular-nums">{tasksView.budgets.disk_io_concurrency}</strong>
-        </div>
-        <input
+      <div style="display:flex;flex-direction:column;gap:5px;">
+        <Slider
           id="b-io"
-          type="range"
-          min="1"
-          max="8"
-          step="1"
-          bind:value={tasksView.budgets.disk_io_concurrency}
-          onchange={() => saveBudgets(tasksView.budgets!)}
+          label="Disk I/O Concurrency"
+          valueDisplay={String(tasksView.budgets.disk_io_concurrency)}
+          scale="linear"
+          min={1}
+          max={8}
+          step={1}
+          value={tasksView.budgets.disk_io_concurrency}
+          presets={IO_PRESETS}
+          oninput={(v) => { tasksView.budgets!.disk_io_concurrency = v; }}
+          onchange={(v) => { tasksView.budgets!.disk_io_concurrency = v; saveBudgets(tasksView.budgets!); }}
         />
         <span class="muted" style="font-size:10.5px;">Parallel folder scans &amp; integrity checks</span>
-      </label>
+      </div>
 
-      <label style="display:flex;flex-direction:column;gap:5px;">
-        <div class="inline-row" style="justify-content:space-between;font-size:12px;">
-          <span>Analysis Cache Budget</span>
-          <strong class="tabular-nums">{fmtMb(tasksView.budgets.cache_max_mb)}</strong>
-        </div>
-        <input
+      <div style="display:flex;flex-direction:column;gap:5px;">
+        <Slider
           id="b-cache"
-          type="range"
-          min="256"
-          max="16384"
-          step="256"
-          bind:value={tasksView.budgets.cache_max_mb}
-          onchange={() => saveBudgets(tasksView.budgets!)}
+          label="Analysis Cache Budget"
+          valueDisplay={fmtMb(tasksView.budgets.cache_max_mb)}
+          scale="piecewise"
+          min={256}
+          max={16384}
+          step={256}
+          value={tasksView.budgets.cache_max_mb}
+          presets={CACHE_PRESETS}
+          oninput={(v) => { tasksView.budgets!.cache_max_mb = v; }}
+          onchange={(v) => { tasksView.budgets!.cache_max_mb = v; saveBudgets(tasksView.budgets!); }}
         />
         <span class="muted" style="font-size:10.5px;">Max disk space for sampled visual frames</span>
-      </label>
+      </div>
     </div>
   </div>
   <div class="card-panel">

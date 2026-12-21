@@ -1,6 +1,7 @@
 use crate::ui::components::motion::{Entrance, Motion};
 use super::super::MediaShackApp;
 use crate::models::{ErrorPolicy, ProcessPriority, QueueTab};
+use crate::ui::components::toggles::switch_row;
 use crate::ui::components::*;
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -362,14 +363,14 @@ impl MediaShackApp {
                         )
                         // Toggles: Include nested subfolders, Keep computer awake, Full A/V decode verify
                         .child(
-                            div()
-                                .id("tog-recursive-import")
+                            switch_row(
+                                "tog-recursive-import",
+                                "Include nested subfolders",
+                                tab.recursive_import,
+                                true,
+                            )
                                 .w_full()
                                 .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
                                         next.recursive_import = !next.recursive_import;
@@ -386,14 +387,14 @@ impl MediaShackApp {
                                 .child(render_toggle_pill(tab.recursive_import)),
                         )
                         .child(
-                            div()
-                                .id("tog-keep-awake")
+                            switch_row(
+                                "tog-keep-awake",
+                                "Keep computer awake",
+                                tab.keep_awake,
+                                true,
+                            )
                                 .w_full()
                                 .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
                                         next.keep_awake = !next.keep_awake;
@@ -410,14 +411,14 @@ impl MediaShackApp {
                                 .child(render_toggle_pill(tab.keep_awake)),
                         )
                         .child(
-                            div()
-                                .id("tog-full-decode")
+                            switch_row(
+                                "tog-full-decode",
+                                "Full A/V decode verify",
+                                tab.full_decode_verify,
+                                true,
+                            )
                                 .w_full()
                                 .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.mutate_active_tab_async(false, cx, |next| {
                                         next.full_decode_verify = !next.full_decode_verify;

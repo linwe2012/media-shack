@@ -62,6 +62,7 @@ export interface AppEventMap {
   "ms-settings-confirm-replace-original": { enabled?: boolean; sessionMuted?: boolean };
   "ms-settings-confirm-replace-larger": { enabled?: boolean; sessionMuted?: boolean };
   "ms-settings-replace-permanent-delete": { enabled: boolean };
+  "ms-settings-quit-on-close-when-idle": { enabled: boolean };
   "ms-settings-table-font-size": { size: number };
   "ms-settings-dev-sandbox": { enabled: boolean };
   "ms-settings-check-updates": void;

@@ -230,6 +230,7 @@ export interface SettingsViewState {
   confirmReplaceLarger: boolean;
   confirmReplaceLargerSessionMuted: boolean;
   replaceOriginalPermanentDelete: boolean;
+  quitOnCloseWhenIdle: boolean;
   isDevBuild: boolean;
   devSandboxEnabled: boolean;
   tableFontSize: number;
@@ -308,6 +309,7 @@ export const settingsView = $state<SettingsViewState>({
   confirmReplaceLarger: false,
   confirmReplaceLargerSessionMuted: false,
   replaceOriginalPermanentDelete: false,
+  quitOnCloseWhenIdle: true,
   isDevBuild: false,
   devSandboxEnabled: false,
   tableFontSize: 11,

@@ -536,7 +536,7 @@
                   <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
                 </div>
                 {#if row.posterUrl}
-                  <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+                  <img src={row.posterUrl} alt="" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
                 {/if}
                 <button type="button" class="tc-card-rm-btn" data-rm={row.id} title="Remove from tab" onclick={() => handle(() => view?.detach(row.id))}>×</button>
                 <div class="tc-gallery-thumb-meta">
@@ -614,7 +614,7 @@
                       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="4" width="20" height="16" rx="2"/><polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/></svg>
                     </div>
                     {#if row.posterUrl}
-                      <img src={row.posterUrl} alt="" loading="lazy" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
+                      <img src={row.posterUrl} alt="" decoding="async" onload={onThumbLoad} onerror={onThumbError} />
                     {/if}
                   </div>
                 {/if}

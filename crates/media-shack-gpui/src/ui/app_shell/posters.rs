@@ -29,7 +29,10 @@ impl MediaShackApp {
                 {
                     self.preview.poster_error_by_source.remove(&row.source_path);
                     self.preview.poster_retry_after.remove(&row.source_path);
-                    self.preview.poster_cache_paths.remove(&row.source_path);
+                    if let Some(old_path) = self.preview.poster_cache_paths.remove(&row.source_path)
+                    {
+                        self.backend.evict_decoded_poster_path(&old_path);
+                    }
                     self.preview.poster_warmed_tabs.remove(qid);
                     if self.preview.preview_job_id.as_deref() == Some(row.id.as_str()) {
                         self.preview.preview_job_id = None;
@@ -81,7 +84,43 @@ impl MediaShackApp {
             })
             .unwrap_or_default();
 
-        if (active_rows_arc.is_none() || active_already_warmed) && other_tabs.is_empty() {
+        // Collect already-known poster paths on the active tab that are not yet decoded in RAM
+        // (e.g. after switching back to a previously disk-warmed tab).
+        let active_undecoded_paths: Vec<std::path::PathBuf> = if let Some(ref rows_arc) = active_rows_arc {
+            let max_predecode = crate::backend_ext::DECODED_POSTER_CACHE_MAX_ENTRIES;
+            let mut paths = Vec::new();
+            let mut seen = HashSet::new();
+            let ordered_iter: Vec<&JobRowSummary> = if self.filter.cached_filtered_indices.len() <= 5_000
+                && !self.filter.cached_filtered_indices.is_empty()
+            {
+                self.filter
+                    .cached_filtered_indices
+                    .iter()
+                    .filter_map(|&ix| rows_arc.get(ix))
+                    .take(max_predecode)
+                    .collect()
+            } else {
+                rows_arc.iter().take(max_predecode).collect()
+            };
+            for row in ordered_iter {
+                if let Some(path) = self.preview.poster_cache_paths.get(&row.source_path) {
+                    if !self.backend.is_poster_decoded(path) && seen.insert(path.clone()) {
+                        paths.push(path.clone());
+                        if paths.len() >= max_predecode {
+                            break;
+                        }
+                    }
+                }
+            }
+            paths
+        } else {
+            Vec::new()
+        };
+
+        if (active_rows_arc.is_none() || active_already_warmed)
+            && other_tabs.is_empty()
+            && active_undecoded_paths.is_empty()
+        {
             return;
         }
         if self.preview.poster_bg_loading_active
@@ -109,6 +148,47 @@ impl MediaShackApp {
         let backend = self.backend.clone();
 
         cx.spawn(async move |this, cx| {
+            let max_predecode = crate::backend_ext::DECODED_POSTER_CACHE_MAX_ENTRIES;
+            let mut active_predecoded = 0usize;
+
+            // Gently pre-decode any already-cached poster paths for the active tab first so
+            // scrolling immediately paints decoded RenderImages without waiting for on-paint decode.
+            if !active_undecoded_paths.is_empty() {
+                for chunk in active_undecoded_paths.chunks(8) {
+                    let still_current = this
+                        .update(cx, |app, _| {
+                            app.preview.poster_tab_preload_gen == preload_gen
+                                && app.settings.bg_task_policy.previews_enabled
+                                && !app.settings.bg_task_policy.previews_paused
+                        })
+                        .unwrap_or(false);
+                    if !still_current {
+                        return;
+                    }
+                    let paths_chunk: Vec<std::path::PathBuf> = chunk.to_vec();
+                    let b = backend.clone();
+                    let decoded_cnt = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let mut n = 0usize;
+                            for p in paths_chunk {
+                                if b.predecode_poster_path(&p) {
+                                    n += 1;
+                                }
+                            }
+                            n
+                        })
+                        .await;
+                    active_predecoded = active_predecoded.saturating_add(decoded_cnt);
+                    if active_predecoded >= max_predecode {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(12))
+                        .await;
+                }
+            }
+
             let mut tab_queue: Vec<(String, Option<Arc<Vec<JobRowSummary>>>)> = Vec::new();
             if !qid.is_empty() && !active_already_warmed {
                 if let Some(rows_arc) = active_rows_arc {
@@ -120,6 +200,7 @@ impl MediaShackApp {
             }
 
             for (tab_id, preloaded_rows) in tab_queue {
+                let is_active_tab = tab_id == qid;
                 let rows_opt = match preloaded_rows {
                     Some(r) => Some(r),
                     None => {
@@ -173,7 +254,7 @@ impl MediaShackApp {
                 let Some(rows_arc) = rows_opt else {
                     continue;
                 };
-                let priority_ix = if tab_id == qid {
+                let priority_ix = if is_active_tab {
                     active_priority_indices.clone()
                 } else {
                     Vec::new()
@@ -250,6 +331,18 @@ impl MediaShackApp {
                     }
                     missing.extend(chunk_missing);
                     let hits_count = chunk_hits.len();
+                    let paths_to_predecode: Vec<std::path::PathBuf> = if is_active_tab
+                        && active_predecoded < max_predecode
+                    {
+                        let remaining = max_predecode.saturating_sub(active_predecoded);
+                        chunk_hits
+                            .iter()
+                            .take(remaining)
+                            .map(|(_, path)| path.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     let keep_going = this
                         .update(cx, |app, cx| {
                             if app.preview.poster_tab_preload_gen != preload_gen {
@@ -269,6 +362,41 @@ impl MediaShackApp {
                         .unwrap_or(false);
                     if !keep_going {
                         return;
+                    }
+
+                    // Pre-decode disk-cache hits for the active tab off the UI thread in small
+                    // paced sub-chunks so scrolling renders decoded thumbnails immediately.
+                    if !paths_to_predecode.is_empty() {
+                        for sub in paths_to_predecode.chunks(8) {
+                            let still_current = this
+                                .update(cx, |app, _| {
+                                    app.preview.poster_tab_preload_gen == preload_gen
+                                        && app.settings.bg_task_policy.previews_enabled
+                                        && !app.settings.bg_task_policy.previews_paused
+                                })
+                                .unwrap_or(false);
+                            if !still_current {
+                                return;
+                            }
+                            let sub_paths: Vec<std::path::PathBuf> = sub.to_vec();
+                            let b = backend.clone();
+                            let decoded_cnt = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let mut n = 0usize;
+                                    for p in sub_paths {
+                                        if b.predecode_poster_path(&p) {
+                                            n += 1;
+                                        }
+                                    }
+                                    n
+                                })
+                                .await;
+                            active_predecoded = active_predecoded.saturating_add(decoded_cnt);
+                            cx.background_executor()
+                                .timer(Duration::from_millis(12))
+                                .await;
+                        }
                     }
                 }
 
@@ -312,10 +440,25 @@ impl MediaShackApp {
                         continue;
                     }
                     let b = backend.clone();
-                    let results: Vec<(String, Result<std::path::PathBuf, String>)> = cx
+                    let should_predecode = is_active_tab && active_predecoded < max_predecode;
+                    let (results, decoded_cnt): (Vec<(String, Result<std::path::PathBuf, String>)>, usize) = cx
                         .background_executor()
-                        .spawn(async move { warm_poster_batch_parallel(&b, batch) })
+                        .spawn(async move {
+                            let res = warm_poster_batch_parallel(&b, batch);
+                            let mut decoded = 0usize;
+                            if should_predecode {
+                                for (_, path_res) in &res {
+                                    if let Ok(path) = path_res {
+                                        if b.predecode_poster_path(path) {
+                                            decoded += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            (res, decoded)
+                        })
                         .await;
+                    active_predecoded = active_predecoded.saturating_add(decoded_cnt);
                     let keep_going = this
                         .update(cx, |app, cx| {
                             let retry_until =
@@ -443,14 +586,19 @@ impl MediaShackApp {
         };
         let now = std::time::Instant::now();
         let mut to_warm: Vec<(String, Option<f64>)> = Vec::new();
+        let mut to_predecode: Vec<std::path::PathBuf> = Vec::new();
         for &ix in &self.filter.cached_filtered_indices[start..end] {
             let Some(job) = rows.get(ix) else { continue };
             if job.source_path.is_empty() || job.source_path.starts_with("mock://") {
                 continue;
             }
-            if self.preview.poster_cache_paths.contains_key(&job.source_path)
-                || self.preview.poster_inflight_keys.contains(&job.source_path)
-            {
+            if let Some(cached_path) = self.preview.poster_cache_paths.get(&job.source_path) {
+                if !self.backend.is_poster_decoded(cached_path) && to_predecode.len() < 48 {
+                    to_predecode.push(cached_path.clone());
+                }
+                continue;
+            }
+            if self.preview.poster_inflight_keys.contains(&job.source_path) {
                 continue;
             }
             if !cache_only {
@@ -464,6 +612,34 @@ impl MediaShackApp {
                 break;
             }
         }
+        // Re-populate decoded RenderImages for visible/look-ahead rows that were evicted from
+        // the bounded LRU cache on very large tabs.
+        if !to_predecode.is_empty() {
+            let backend = self.backend.clone();
+            let qid_predecode = qid.clone();
+            cx.spawn(async move |this, cx| {
+                let any_decoded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut decoded = false;
+                        for path in to_predecode {
+                            if backend.predecode_poster_path(&path) {
+                                decoded = true;
+                            }
+                        }
+                        decoded
+                    })
+                    .await;
+                if any_decoded {
+                    let _ = this.update(cx, |app, cx| {
+                        if app.active_queue_id() == qid_predecode {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         if to_warm.is_empty() {
             self.schedule_poster_retry_wakeup(cx);
             return;
@@ -475,7 +651,10 @@ impl MediaShackApp {
             cx.spawn(async move |this, cx| {
                 let hits: Vec<_> = cx.background_executor().spawn(async move {
                     to_warm.into_iter().filter_map(|(src, _)| {
-                        backend.cached_poster_path(&src).map(|path| (src, path))
+                        backend.cached_poster_path(&src).map(|path| {
+                            backend.predecode_poster_path(&path);
+                            (src, path)
+                        })
                     }).collect()
                 }).await;
                 let _ = this.update(cx, |app, cx| {
@@ -507,7 +686,15 @@ impl MediaShackApp {
                 let b = backend.clone();
                 let results: Vec<(String, Result<std::path::PathBuf, String>)> = cx
                     .background_executor()
-                    .spawn(async move { warm_poster_batch_parallel(&b, batch) })
+                    .spawn(async move {
+                        let res = warm_poster_batch_parallel(&b, batch);
+                        for (_, path_res) in &res {
+                            if let Ok(path) = path_res {
+                                b.predecode_poster_path(path);
+                            }
+                        }
+                        res
+                    })
                     .await;
                 let keep_going = this
                     .update(cx, |app, cx| {

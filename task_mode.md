@@ -11,7 +11,12 @@ This document is a quick-start operational guide for sandboxed AI task agents wo
 > - **CI fix (auto-expedited):** add `fix_ci = true` (cancels active local build & remote CI, runs isolated, pushes immediately).
 > - **Urgent bug fix (expedited):** add `expedite = true` (cancels active local build & remote CI, runs isolated, pushes immediately).
 >
-> **ALWAYS inspect `.dev-executor/responses/<id>.state` ~2s after submitting a `.toml` release:** if it returns **`done id=<id> exit=75 ci_fix_assigned=1`**, read `.dev-executor/responses/<id>.log` — it contains a **previously failed remote CI run** assigned exclusively to you (45m lease). Check if your changes already fix it; if not, **fix the CI failure even if unrelated** and resubmit a new `.dev-executor/releases/<id>.toml` with `fix_ci = true`. If `.state` shows `running`, `queued ... waiting_for_ci=1`, or `exit=0`, you are done (fire-and-forget). Standalone `npm check`/`build`, `cargo build`/`test`, and `git push` are blocked unless prefixed with `@override`.
+> **ALWAYS inspect `.dev-executor/responses/<id>.state` ~2s after submitting a `.toml` release:** if it returns **`done id=<id> exit=75 ci_fix_assigned=1`**, read `.dev-executor/responses/<id>.log` — it contains a **previously failed remote CI run** assigned exclusively to you (45m lease). Check if your changes already fix it; if not, **fix the CI failure even if unrelated** and resubmit a new `.dev-executor/releases/<id>.toml` with `fix_ci = true`. Standalone `npm check`/`build`, `cargo build`/`test`, and `git push` are blocked unless prefixed with `@override`.
+>
+> **CI BABYSITTING SCHEDULE (MANDATORY DURING ACTIVE WINDOWS):**
+> - **Workdays 10:00 AM–7:00 PM** and **after midnight (12:00 AM+)** (local time): **ALWAYS babysit** both the local build/`/Applications` install (poll `.dev-executor/responses/<id>.state` until `exit=0` and verify both apps installed) and remote GitHub Actions CI (`gh run list` via `.dev-executor/readonly/`) until CI passes 100%; if any job fails, inspect logs, fix, and resubmit with `fix_ci = true`.
+> - **All other hours** (fast interactive iteration): fire-and-forget once `.state` shows `running`, `queued ... waiting_for_ci=1`, or `exit=0` (still do the ~2s `exit=75` check above), unless the user explicitly asks to babysit.
+> - **Temporary overrides**: Per-conversation user instructions (e.g., "do not release yet") apply only to that conversation—do not write temporary overrides into `task_mode.md`. Always propose `task_mode.md` changes to the user before editing it.
 >
 > **PARALLELIZE WITH SUB-AGENTS WHENEVER POSSIBLE:**
 > Whenever a task has independent workstreams (e.g., Tauri UI vs. GPUI vs. `media-shack-core`, multi-file investigations, parallel audits, or multi-part features), **always divide the work and delegate to concurrent sub-agents** so tasks execute in parallel instead of sequentially. Partition each sub-agent into non-overlapping file sets or read-only research scopes, give each a clear self-contained goal, and synthesize/release once they finish.
@@ -111,10 +116,11 @@ files = [
 ### Multi-Agent Release Lifecycle
 1. **Always use unique filenames/IDs and scoped `files = [...]`**: Omit `version` (auto-incremented patch) and list only the files you changed so other agents' uncommitted work stays untouched.
 2. **CI-gated compaction**: While remote GitHub Actions CI is running, `dev-executor.sh` defers new `.dev-executor/releases/*.toml` manifests without blocking `.dev-executor/requests/` commands. Once remote CI finishes, all waiting releases compact into **one** commit, tag, and build (preempting any lagging local build).
-3. **Always check release output for failed CI (`exit=75 ci_fix_assigned=1`)**:
+3. **Always check release output for failed CI (`exit=75 ci_fix_assigned=1`) & follow the CI babysitting schedule**:
    - Wait ~2 seconds after dropping `.dev-executor/releases/<id>.toml` and check `.dev-executor/responses/<id>.state`.
-   - If it shows `running`, `queued ... waiting_for_ci=1`, or `exit=0`, stop there (fire-and-forget; don't poll CI unless the user asked).
    - If it shows **`done id=<id> exit=75 ci_fix_assigned=1`**, read **`.dev-executor/responses/<id>.log`** — it contains the failing job and log tail from a previous remote CI failure, and grants you an **exclusive 45-minute fix claim** (other agents won't be alerted while you fix it). Fix the failure (even if unrelated to your task) and resubmit a new `.dev-executor/releases/<id>.toml` with **`fix_ci = true`**.
+   - **During workdays 10:00 AM–7:00 PM or after midnight (12:00 AM+)** (or whenever the user asks): do **not** fire-and-forget—poll `.dev-executor/responses/<id>.state` until `exit=0` (confirming both `/Applications` bundles installed) and poll remote GitHub Actions CI (`gh run list` via `.dev-executor/readonly/`) until all jobs pass (`conclusion: success`), fixing and resubmitting with `fix_ci = true` if anything fails.
+   - **Outside those windows**: if `.state` shows `running`, `queued ... waiting_for_ci=1`, or `exit=0`, stop there (fire-and-forget).
 4. **Partition file ownership**: Avoid editing the same files simultaneously with another agent. Use `@override <cmd>` in `.dev-executor/requests/` only when a standalone `npm`/`cargo`/`git push` is genuinely required.
 
 ---

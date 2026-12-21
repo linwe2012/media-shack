@@ -5,8 +5,8 @@ use crate::ui::app_shell::MediaShackApp;
 use crate::ui::components::{
     lucide_icon, modal_btn, render_toggle_pill, seg_option, seg_option_base, seg_track_bar,
     settings_status_pill, slider_with_presets, toggles::switch_row, ui_button, ui_input_box,
-    ButtonSize, ButtonVariant, SettingsPillTone, SliderPreset, CTRL_H_MD, CTRL_RADIUS_MD,
-    CTRL_RADIUS_SM,
+    ButtonSize, ButtonVariant, SettingsPillTone, SliderPreset, SliderScale, CTRL_H_MD,
+    CTRL_RADIUS_MD, CTRL_RADIUS_SM,
 };
 use crate::ui::theme::Palette;
 use gpui_kit::assets::IconName;
@@ -658,9 +658,13 @@ impl SettingsView {
                                                 "st-tb-alpha",
                                                 "Title Bar Transparency",
                                                 format!("{}%", s.titlebar_alpha),
+                                                SliderScale::Linear,
+                                                0.0,
+                                                100.0,
                                                 s.titlebar_alpha as f32,
                                                 titlebar_alpha_slider.clone(),
                                                 ALPHA_PRESETS,
+                                                None,
                                                 move |val, window, cx| {
                                                     let pct = val.round().clamp(0.0, 100.0) as u8;
                                                     let _ = app_weak.update(cx, |this, app_cx| {
@@ -694,9 +698,13 @@ impl SettingsView {
                                                 "st-bg-alpha",
                                                 "Background Transparency",
                                                 format!("{}%", s.bg_alpha),
+                                                SliderScale::Linear,
+                                                0.0,
+                                                100.0,
                                                 s.bg_alpha as f32,
                                                 bg_alpha_slider.clone(),
                                                 ALPHA_PRESETS,
+                                                None,
                                                 move |val, window, cx| {
                                                     let pct = val.round().clamp(0.0, 100.0) as u8;
                                                     let _ = app_weak.update(cx, |this, app_cx| {
@@ -802,6 +810,36 @@ impl SettingsView {
                                     )
                                     .child(render_toggle_pill(
                                         s.replace_original_permanent_delete,
+                                    )),
+                            )
+                            .child(
+                                switch_row("st-quit-on-close-when-idle", "Exit app when closing window (when idle)", s.quit_on_close_when_idle, true)
+                                    .on_click(self.app_listener_local(cx, |this, _, _, _cx| {
+                                        this.settings.ui_settings.quit_on_close_when_idle =
+                                            !this.settings.ui_settings.quit_on_close_when_idle;
+                                        this.persist_settings();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(Palette::text())
+                                                    .child("Exit app when closing window (when idle)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(Palette::muted())
+                                                    .child("Quit Media Shack when clicking the window close button if no job is actively running. When off, closing the window keeps the app in the Dock."),
+                                            ),
+                                    )
+                                    .child(render_toggle_pill(
+                                        s.quit_on_close_when_idle,
                                     )),
                             )
                             .child(

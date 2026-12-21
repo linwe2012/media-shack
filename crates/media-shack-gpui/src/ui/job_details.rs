@@ -687,6 +687,7 @@ impl MediaShackApp {
         self.transcode.job_edit_preset_name_input.update(cx, |s, cx| {
             s.set_value(String::new(), window, cx);
         });
+        self.sync_job_edit_sliders(cx);
         cx.notify();
     }
 
